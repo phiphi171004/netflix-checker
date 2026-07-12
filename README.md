@@ -133,7 +133,68 @@ Render tự set `PORT` — **không** cần `CHECKER_PORT`.
 
 File `render.yaml` ở root repo — Render → **New Blueprint Instance** → chọn repo.
 
+## Deploy frontend lên Vercel
+
+### 1) Dashboard
+
+1. [vercel.com](https://vercel.com) → **Add New…** → **Project**
+2. Import repo `phiphi171004/netflix-checker`
+3. Điền form:
+
+| Field | Giá trị |
+|-------|---------|
+| **Framework Preset** | Next.js (auto) |
+| **Root Directory** | `frontend-next` ← **bắt buộc** (Edit → chọn folder) |
+| **Build Command** | `npm run build` (mặc định) |
+| **Output Directory** | để trống (Next.js tự lo) |
+| **Install Command** | `npm install` |
+
+### 2) Environment Variables (Vercel → Settings → Environment Variables)
+
+| Key | Value | Environments |
+|-----|--------|--------------|
+| `NEXT_PUBLIC_API_BASE` | `https://netflix-checker-api.onrender.com` | Production, Preview, Development |
+
+> Không có dấu `/` cuối URL.
+
+### 3) Deploy
+
+Bấm **Deploy**. Xong sẽ có URL kiểu:
+
+`https://netflix-checker-xxx.vercel.app`
+
+### 4) Nối CORS phía Render (BE)
+
+Vào Render → service API → **Environment** → sửa:
+
+```text
+CORS_ORIGINS=https://netflix-checker-xxx.vercel.app
+```
+
+Hoặc tạm:
+
+```text
+CORS_ORIGINS=*
+```
+
+Rồi **Manual Deploy** / restart BE một lần.
+
+### 5) Local vẫn dùng env riêng
+
+`frontend-next/.env.local` (gitignored) — không ảnh hưởng Vercel.
+
+### CLI (tuỳ chọn)
+
+```bash
+cd frontend-next
+npx vercel login
+npx vercel          # preview
+npx vercel --prod   # production
+# khi hỏi: set root = frontend-next, env NEXT_PUBLIC_API_BASE=...
+```
+
 ## Bảo mật
 
 - Không commit `.env` / cookie thật
 - Chỉ commit `.env.example`
+- URL API public qua `NEXT_PUBLIC_*` (client bundle) — không để secret thật vào biến `NEXT_PUBLIC_`
