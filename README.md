@@ -3,14 +3,14 @@
 FE (Next.js) + BE (Flask) + Supabase.  
 **Chỉ dùng cookie tài khoản bạn sở hữu / được phép kiểm tra.**
 
-Cookie live được lưu trong **database** (không lưu folder local).
+Cookie live lưu trong **database** (Supabase).
 
 ## Cấu trúc
 
 ```text
 backend/            ← API Flask + job nền + Supabase
   app.py
-  checker/
+  checker/          ← logic check / batch / DB (dùng bởi BE)
   .env.example
   requirements.txt
   start_backend.bat
@@ -87,5 +87,4 @@ NEXT_PUBLIC_API_BASE=http://127.0.0.1:5050
 ## Bảo mật
 
 - Không commit `.env` / cookie thật
-- Repo chỉ có `.env.example`
-- Cookie runtime local (`cookies/`, `output/`, …) bị ignore — web lưu DB
+- Chỉ commit `.env.example`

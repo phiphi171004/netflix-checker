@@ -29,7 +29,7 @@ frontend-next/.vercel/
 frontend-next/*.tsbuildinfo
 frontend-next/next-env.d.ts
 
-# ── Local runtime (CLI may recreate; web uses Supabase) ────
+# ── Accidental local dumps ─────────────────────────────────
 cookies/
 output/
 failed/
