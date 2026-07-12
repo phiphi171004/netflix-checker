@@ -1,8 +1,16 @@
-const API_BASE = (
-  process.env.NEXT_PUBLIC_API_BASE || "https://netflix-checker-api.onrender.com"
-).replace(/\/$/, "");
+/** Set in .env.local — never hardcode production URL in source. */
+const API_BASE = (process.env.NEXT_PUBLIC_API_BASE || "").replace(/\/$/, "");
 
 export function getApiBase() {
+  return API_BASE;
+}
+
+function requireApiBase(): string {
+  if (!API_BASE) {
+    throw new Error(
+      "Missing NEXT_PUBLIC_API_BASE. Copy frontend-next/.env.example → .env.local and set the backend URL."
+    );
+  }
   return API_BASE;
 }
 
@@ -26,7 +34,7 @@ export async function api<T = Record<string, unknown>>(
     body = JSON.stringify(opts.json);
   }
 
-  const res = await fetch(`${API_BASE}${path}`, {
+  const res = await fetch(`${requireApiBase()}${path}`, {
     method: opts.method || "GET",
     headers,
     body,

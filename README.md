@@ -43,16 +43,15 @@ python -m venv ..\venv
 ```bash
 cd frontend-next
 copy .env.example .env.local
-# NEXT_PUBLIC_API_BASE=https://netflix-checker-api.onrender.com
+# sửa .env.local: NEXT_PUBLIC_API_BASE=<URL backend>
 npm install
 npm run dev
 ```
 
 → User: `http://127.0.0.1:3000/`  
-→ Admin: `http://127.0.0.1:3000/admin`  
-→ BE (production): `https://netflix-checker-api.onrender.com`
+→ Admin: `http://127.0.0.1:3000/admin`
 
-Hoặc: `frontend-next\start_frontend.bat` (trỏ API Render).
+URL BE **không** hardcode trong source — chỉ nằm trong `.env.local` (gitignored).
 
 ## Flow
 
@@ -79,10 +78,10 @@ CHECKER_HOST=127.0.0.1
 CHECKER_PORT=5050
 ```
 
-### `frontend-next/.env.local`
+### `frontend-next/.env.local` (không commit)
 
 ```env
-NEXT_PUBLIC_API_BASE=https://netflix-checker-api.onrender.com
+NEXT_PUBLIC_API_BASE=https://your-backend.onrender.com
 ```
 
 ## Deploy backend lên Render
@@ -120,10 +119,9 @@ Render tự set `PORT` — **không** cần `CHECKER_PORT`.
 
 ### 3) Sau khi deploy
 
-- API: `https://netflix-checker-api.onrender.com` (URL Render cấp)
-- Health: mở `https://…/api/live-accounts` (JSON ok / list)
-- FE: set  
-  `NEXT_PUBLIC_API_BASE=https://netflix-checker-api.onrender.com`
+- API: URL Render cấp (vd `https://….onrender.com`)
+- Health: mở `https://…/api/live-accounts`
+- FE: ghi URL đó vào `frontend-next/.env.local` → `NEXT_PUBLIC_API_BASE=...`
 
 ### 4) Lưu ý free tier
 
