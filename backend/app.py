@@ -126,9 +126,18 @@ def root():
     )
 
 
-@app.get("/api/health")
+@app.route("/api/health", methods=["GET", "HEAD"])
 def health():
-    return jsonify({"ok": True, "db": db_health() if is_db_configured() else {"configured": False}})
+    """Liveness probe. HEAD = empty 200 (Render/LB). GET = JSON + DB status."""
+    if request.method == "HEAD":
+        return ("", 200, {"Cache-Control": "no-store"})
+    return jsonify(
+        {
+            "ok": True,
+            "service": "netflix-checker-backend",
+            "db": db_health() if is_db_configured() else {"configured": False},
+        }
+    )
 
 
 # ---------- public user APIs ----------
