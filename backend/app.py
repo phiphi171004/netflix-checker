@@ -25,7 +25,9 @@ from flask_cors import CORS
 load_dotenv()
 
 from checker.batches import (  # noqa: E402
-    create_batch_and_start,
+    MAX_UPLOAD_CHUNK,
+    add_items_to_batch,
+    create_batch,
     DEFAULT_TIMEOUT,
     DEFAULT_WORKERS,
     MAX_WORKERS,
@@ -35,6 +37,7 @@ from checker.batches import (  # noqa: E402
     list_batches,
     mark_stale_batches,
     request_stop,
+    start_batch_check,
 )
 from checker.cookies import extract_cookie_bundles  # noqa: E402
 from checker.db import (  # noqa: E402
@@ -359,99 +362,140 @@ def admin_db_health():
 
 
 # ---------- admin: phiếu hàng (batches) ----------
+# Flow: POST create (empty) → POST .../items (chunks) → POST .../start (check)
+
+
+def _parse_upload_items_from_request(max_files: int | None = None) -> list[dict]:
+    """Read cookie items from multipart files[] or JSON {items:[...]}."""
+    cap = max_files if max_files is not None else MAX_UPLOAD_CHUNK
+    files = request.files.getlist("files") or request.files.getlist("files[]")
+    if not files and request.files.get("file"):
+        files = [request.files.get("file")]
+    items: list[dict] = []
+    if files:
+        for f in files[:cap]:
+            if f is None:
+                continue
+            try:
+                content = f.read().decode("utf-8", errors="ignore").strip()
+            except Exception:
+                continue
+            if content:
+                items.append(
+                    {
+                        "filename": f.filename or "cookie.txt",
+                        "cookie_content": content,
+                    }
+                )
+        return items
+
+    data = request.get_json(silent=True) or {}
+    for it in (data.get("items") or [])[:cap]:
+        if not isinstance(it, dict):
+            continue
+        c = (it.get("cookie_content") or "").strip()
+        if c:
+            items.append(
+                {
+                    "filename": it.get("filename") or "cookie.txt",
+                    "cookie_content": c,
+                }
+            )
+    return items
 
 
 @app.post("/api/admin/batches")
 @require_admin
 def admin_create_batch():
     """
-    Tạo 1 phiếu hàng + list cookie → lưu DB → BE check nền.
-    multipart: files[] + optional name, workers, timeout
+    Tạo phiếu trống (status=ready). Không tự check.
+    Body JSON: { name? }  hoặc form field name.
+    Optional: kèm files/items lần đầu (≤ MAX_UPLOAD_CHUNK) — vẫn không auto-check.
     """
     if not is_db_configured():
         return jsonify({"ok": False, "error": "DATABASE_URL chưa cấu hình"}), 400
 
-    files = request.files.getlist("files") or request.files.getlist("files[]")
-    if not files and request.files.get("file"):
-        files = [request.files.get("file")]
-    if not files:
-        # JSON body fallback: { items: [{filename, cookie_content}], name }
+    name = None
+    if request.content_type and "multipart" in (request.content_type or ""):
+        name = request.form.get("name") or None
+    else:
         data = request.get_json(silent=True) or {}
-        raw_items = data.get("items") or []
-        items = []
-        for it in raw_items:
-            if not isinstance(it, dict):
-                continue
-            c = (it.get("cookie_content") or "").strip()
-            if c:
-                items.append(
-                    {
-                        "filename": it.get("filename") or "cookie.txt",
-                        "cookie_content": c,
-                    }
-                )
         name = data.get("name")
-        try:
-            timeout = max(5, int(data.get("timeout") or DEFAULT_TIMEOUT))
-        except Exception:
-            timeout = DEFAULT_TIMEOUT
-        try:
-            workers = max(1, min(MAX_WORKERS, int(data.get("workers") or DEFAULT_WORKERS)))
-        except Exception:
-            workers = DEFAULT_WORKERS
-        if not items:
-            return jsonify({"ok": False, "error": "Thiếu files hoặc items"}), 400
-        try:
-            result = create_batch_and_start(
-                items, name=name, timeout=timeout, workers=workers
-            )
-            return jsonify(
-                {
-                    "ok": True,
-                    "batch": result.get("batch"),
-                    "workers": result.get("workers"),
-                    "timeout": result.get("timeout"),
-                    "runner": result.get("runner"),
-                    "message": (
-                        "Đã tạo phiếu — check chạy process/pool riêng, "
-                        "API user vẫn ưu tiên. Tắt FE không ảnh hưởng."
-                    ),
-                }
-            )
-        except Exception as exc:
-            return jsonify({"ok": False, "error": str(exc)}), 500
+        if not name:
+            name = request.form.get("name")
 
-    files = files[:200]
-    name = request.form.get("name") or None
+    items = _parse_upload_items_from_request()
     try:
-        timeout = max(5, int(request.form.get("timeout") or DEFAULT_TIMEOUT))
+        batch = create_batch(items=items or None, name=name)
+        return jsonify(
+            {
+                "ok": True,
+                "batch": batch,
+                "upload_chunk_max": MAX_UPLOAD_CHUNK,
+                "message": (
+                    f"Đã tạo phiếu · {batch.get('total') or 0} cookie trong DB. "
+                    "Tiếp tục Upload chunk hoặc bấm Check khi đủ."
+                ),
+            }
+        )
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 500
+
+
+@app.post("/api/admin/batches/<batch_id>/items")
+@require_admin
+def admin_add_batch_items(batch_id: str):
+    """
+    Upload thêm cookie vào phiếu (chunk). multipart files[] hoặc JSON items.
+    Không start check.
+    """
+    if not is_db_configured():
+        return jsonify({"ok": False, "error": "DATABASE_URL chưa cấu hình"}), 400
+
+    items = _parse_upload_items_from_request()
+    if not items:
+        return jsonify({"ok": False, "error": "Thiếu files/items trong chunk"}), 400
+    try:
+        batch = add_items_to_batch(batch_id, items)
+        return jsonify(
+            {
+                "ok": True,
+                "batch": batch,
+                "added": batch.get("added"),
+                "pending": batch.get("pending"),
+                "message": (
+                    f"+{batch.get('added')} cookie · tổng {batch.get('total')} · "
+                    f"PENDING {batch.get('pending')}"
+                ),
+            }
+        )
+    except Exception as exc:
+        msg = str(exc)
+        code = 404 if "Không tìm thấy" in msg else 400
+        return jsonify({"ok": False, "error": msg}), code
+
+
+@app.post("/api/admin/batches/<batch_id>/start")
+@require_admin
+def admin_start_batch(batch_id: str):
+    """
+    Bắt đầu check các item PENDING đã có trong DB của phiếu.
+    """
+    if not is_db_configured():
+        return jsonify({"ok": False, "error": "DATABASE_URL chưa cấu hình"}), 400
+
+    data = request.get_json(silent=True) or {}
+    try:
+        timeout = max(5, int(data.get("timeout") or DEFAULT_TIMEOUT))
     except Exception:
         timeout = DEFAULT_TIMEOUT
     try:
-        workers = max(1, min(MAX_WORKERS, int(request.form.get("workers") or DEFAULT_WORKERS)))
+        workers = max(1, min(MAX_WORKERS, int(data.get("workers") or DEFAULT_WORKERS)))
     except Exception:
         workers = DEFAULT_WORKERS
 
-    items = []
-    for f in files:
-        try:
-            content = f.read().decode("utf-8", errors="ignore").strip()
-        except Exception:
-            continue
-        if content:
-            items.append(
-                {
-                    "filename": f.filename or "cookie.txt",
-                    "cookie_content": content,
-                }
-            )
-    if not items:
-        return jsonify({"ok": False, "error": "Không đọc được cookie nào"}), 400
-
     try:
-        result = create_batch_and_start(
-            items, name=name, timeout=timeout, workers=workers
-        )
+        result = start_batch_check(batch_id, timeout=timeout, workers=workers)
         return jsonify(
             {
                 "ok": True,
@@ -459,14 +503,17 @@ def admin_create_batch():
                 "workers": result.get("workers"),
                 "timeout": result.get("timeout"),
                 "runner": result.get("runner"),
+                "pending": result.get("pending"),
                 "message": (
-                    "Đã tạo phiếu — check chạy process/pool riêng, "
-                    "API user vẫn ưu tiên. Tắt FE không ảnh hưởng."
+                    f"Đã start check · PENDING {result.get('pending')} · "
+                    f"runner={result.get('runner')} · workers={result.get('workers')}"
                 ),
             }
         )
     except Exception as exc:
-        return jsonify({"ok": False, "error": str(exc)}), 500
+        msg = str(exc)
+        code = 404 if "Không tìm thấy" in msg else 400
+        return jsonify({"ok": False, "error": msg}), code
 
 
 @app.get("/api/admin/batches")

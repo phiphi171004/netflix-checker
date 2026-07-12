@@ -1,14 +1,13 @@
 """
-Batch / "phiếu hàng" model:
-  - Admin tạo 1 phiếu (batch) kèm list cookie tại thời điểm upload
-  - BE check nền từng item, update liên tục vào DB
-  - FE chỉ poll — tắt/mở không ảnh hưởng job
+Batch / "phiếu hàng" model (2 bước):
+  1) Upload: tạo phiếu + append cookie theo chunk → status ready (chưa check)
+  2) Check: admin bấm start → process riêng đọc PENDING từ DB
 
-Performance (tránh lag/fail API khi check 200 cookie):
-  - Job chạy process riêng (không chia GIL/thread pool với Flask)
+Performance:
+  - Job chạy process riêng (không chia GIL với Flask)
   - Pool DB worker tách khỏi pool API
-  - Progress ghi DB debounce; bỏ UPDATE "CHECKING" mỗi item
-  - Cap workers + chỉ 1 batch chạy tại 1 thời điểm
+  - Progress ghi DB debounce; check đọc PENDING theo page (RAM ổn với 2k+)
+  - Cap workers + chỉ 1 batch running tại 1 thời điểm
 """
 
 from __future__ import annotations
@@ -49,6 +48,10 @@ USE_PROCESS = str(os.environ.get("CHECK_USE_PROCESS") or "1").strip().lower() no
     "no",
     "off",
 }
+# Max cookies accepted per upload-items API call (FE should chunk).
+MAX_UPLOAD_CHUNK = max(20, min(300, int(os.environ.get("CHECK_UPLOAD_CHUNK") or 150)))
+# Pending items loaded per page while checking (keeps RAM flat for 2k+ batches).
+CHECK_PAGE_SIZE = max(10, min(100, int(os.environ.get("CHECK_PAGE_SIZE") or 40)))
 
 _stop_flags: Dict[str, bool] = {}
 _lock = threading.Lock()
@@ -91,7 +94,7 @@ def request_stop(batch_id: str) -> None:
                                 ELSE COALESCE(message, '') || ' · stop requested'
                             END,
                             updated_at = NOW()
-                        WHERE id = %s AND status IN ('running', 'queued')
+                        WHERE id = %s AND status = 'running'
                         """,
                         (batch_id,),
                     )
@@ -194,25 +197,10 @@ def _pct(done: int, total: int) -> int:
     return int(round(100 * done / total))
 
 
-def create_batch(
-    items: List[Dict[str, str]],
-    name: Optional[str] = None,
-) -> Dict[str, Any]:
-    """
-    Create a batch (phiếu) and insert all cookies as PENDING items.
-    Returns batch summary (does not start check by itself).
-    """
-    if not is_db_configured():
-        raise RuntimeError("DATABASE_URL not configured")
-    ensure_batch_tables()
-
-    batch_id = secrets.token_urlsafe(10)
-    now = _now()
-    display_name = (name or "").strip() or f"Phiếu {now.strftime('%Y-%m-%d %H:%M:%S')}"
-
-    prepared = []
-    for it in items:
-        filename = it.get("filename") or "cookie.txt"
+def _prepare_items(items: List[Dict[str, str]]) -> List[Dict[str, str]]:
+    prepared: List[Dict[str, str]] = []
+    for it in items or []:
+        filename = (it.get("filename") or "cookie.txt").strip() or "cookie.txt"
         content = extract_netscape_for_storage(it.get("cookie_content") or "")
         if not content:
             continue
@@ -223,23 +211,43 @@ def create_batch(
                 "content_hash": content_hash(content),
             }
         )
+    return prepared
 
+
+def create_batch(
+    items: Optional[List[Dict[str, str]]] = None,
+    name: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Create a phiếu. Status = ready (chưa check).
+    Optional initial items (usually empty — FE uploads via add_items_to_batch).
+    """
+    if not is_db_configured():
+        raise RuntimeError("DATABASE_URL not configured")
+    ensure_batch_tables()
+
+    batch_id = secrets.token_urlsafe(10)
+    now = _now()
+    display_name = (name or "").strip() or f"Phiếu {now.strftime('%Y-%m-%d %H:%M:%S')}"
+    prepared = _prepare_items(items or [])
     total = len(prepared)
+    msg = (
+        f"Sẵn sàng · {total} cookie trong DB — bấm Check để chạy"
+        if total
+        else "Phiếu trống — upload cookie (chunk) rồi bấm Check"
+    )
+
     with db_conn() as conn:
         with conn:
             with conn.cursor() as cur:
                 cur.execute(
                     """
                     INSERT INTO check_batches (
-                        id, name, status, total, done, kept, discarded, failed, message
-                    ) VALUES (%s, %s, 'queued', %s, 0, 0, 0, 0, %s)
+                        id, name, status, total, done, kept, discarded, failed,
+                        message, stop_requested
+                    ) VALUES (%s, %s, 'ready', %s, 0, 0, 0, 0, %s, FALSE)
                     """,
-                    (
-                        batch_id,
-                        display_name,
-                        total,
-                        f"Phiếu tạo với {total} cookie — chờ check",
-                    ),
+                    (batch_id, display_name, total, msg),
                 )
                 for p in prepared:
                     cur.execute(
@@ -254,7 +262,7 @@ def create_batch(
                             p["filename"],
                             p["cookie_content"],
                             p["content_hash"],
-                            "Trong phiếu — chờ BE check",
+                            "Đã lưu DB — chờ Check",
                         ),
                     )
 
@@ -263,7 +271,7 @@ def create_batch(
         _mem[batch_id] = {
             "id": batch_id,
             "name": display_name,
-            "status": "queued",
+            "status": "ready",
             "total": total,
             "done": 0,
             "kept": 0,
@@ -271,10 +279,236 @@ def create_batch(
             "failed": 0,
             "percent": 0,
             "current_file": None,
-            "message": f"Phiếu {display_name} — {total} TK",
+            "message": msg,
         }
 
-    return get_batch(batch_id) or {"id": batch_id, "total": total, "status": "queued"}
+    return get_batch(batch_id) or {"id": batch_id, "total": total, "status": "ready"}
+
+
+def add_items_to_batch(
+    batch_id: str,
+    items: List[Dict[str, str]],
+) -> Dict[str, Any]:
+    """
+    Append cookie items to an existing phiếu (upload phase).
+    Rejects if batch is currently running.
+    """
+    if not is_db_configured():
+        raise RuntimeError("DATABASE_URL not configured")
+    ensure_batch_tables()
+
+    batch = get_batch(batch_id)
+    if not batch:
+        raise RuntimeError("Không tìm thấy phiếu")
+
+    st = str(batch.get("status") or "").lower()
+    if st == "running":
+        raise RuntimeError("Phiếu đang check — không thể upload thêm. Dừng job trước.")
+
+    prepared = _prepare_items(items)
+    if not prepared:
+        raise RuntimeError("Không có cookie hợp lệ trong chunk")
+
+    if len(prepared) > MAX_UPLOAD_CHUNK:
+        raise RuntimeError(
+            f"Chunk quá lớn ({len(prepared)}). Tối đa {MAX_UPLOAD_CHUNK} file/request."
+        )
+
+    with db_conn() as conn:
+        with conn:
+            with conn.cursor() as cur:
+                for p in prepared:
+                    cur.execute(
+                        """
+                        INSERT INTO check_batch_items (
+                            batch_id, filename, cookie_content, content_hash,
+                            status, status_label, message
+                        ) VALUES (%s, %s, %s, %s, 'PENDING', 'PENDING · chờ check', %s)
+                        """,
+                        (
+                            batch_id,
+                            p["filename"],
+                            p["cookie_content"],
+                            p["content_hash"],
+                            "Đã lưu DB — chờ Check",
+                        ),
+                    )
+                cur.execute(
+                    "SELECT COUNT(*) FROM check_batch_items WHERE batch_id = %s",
+                    (batch_id,),
+                )
+                total = int(cur.fetchone()[0])
+                cur.execute(
+                    """
+                    SELECT COUNT(*) FROM check_batch_items
+                    WHERE batch_id = %s AND status = 'PENDING'
+                    """,
+                    (batch_id,),
+                )
+                pending = int(cur.fetchone()[0])
+                cur.execute(
+                    """
+                    UPDATE check_batches
+                    SET total = %s,
+                        status = 'ready',
+                        finished_at = NULL,
+                        stop_requested = FALSE,
+                        message = %s,
+                        updated_at = NOW()
+                    WHERE id = %s
+                    """,
+                    (
+                        total,
+                        f"Sẵn sàng · {total} cookie · PENDING {pending} — bấm Check",
+                        batch_id,
+                    ),
+                )
+
+    with _lock:
+        m = _mem.setdefault(batch_id, {"id": batch_id})
+        m["status"] = "ready"
+        m["total"] = total
+        m["message"] = f"Sẵn sàng · {total} cookie · PENDING {pending}"
+
+    out = get_batch(batch_id) or {}
+    out["added"] = len(prepared)
+    out["pending"] = pending
+    return out
+
+
+def _count_items_by_status(batch_id: str) -> Dict[str, int]:
+    with db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT status, COUNT(*) FROM check_batch_items
+                WHERE batch_id = %s
+                GROUP BY status
+                """,
+                (batch_id,),
+            )
+            counts: Dict[str, int] = {}
+            for row in cur.fetchall() or []:
+                counts[str(row[0] or "").upper()] = int(row[1])
+            return counts
+
+
+def count_pending(batch_id: str) -> int:
+    with db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT COUNT(*) FROM check_batch_items
+                WHERE batch_id = %s AND status IN ('PENDING', 'CHECKING')
+                """,
+                (batch_id,),
+            )
+            return int(cur.fetchone()[0])
+
+
+def find_running_batch_id() -> Optional[str]:
+    ensure_batch_tables()
+    with db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id FROM check_batches
+                WHERE status = 'running'
+                ORDER BY updated_at DESC
+                LIMIT 1
+                """
+            )
+            row = cur.fetchone()
+            return str(row[0]) if row else None
+
+
+def start_batch_check(
+    batch_id: str,
+    timeout: int = DEFAULT_TIMEOUT,
+    workers: int = DEFAULT_WORKERS,
+) -> Dict[str, Any]:
+    """
+    Start check on items already in DB (PENDING only).
+    Does not accept file upload.
+    """
+    if not is_db_configured():
+        raise RuntimeError("DATABASE_URL not configured")
+    ensure_batch_tables()
+
+    batch = get_batch(batch_id)
+    if not batch:
+        raise RuntimeError("Không tìm thấy phiếu")
+
+    st = str(batch.get("status") or "").lower()
+    if st == "running":
+        raise RuntimeError("Phiếu này đang check rồi")
+
+    other = find_running_batch_id()
+    if other and other != batch_id:
+        raise RuntimeError(
+            f"Đang có phiếu khác chạy ({other[:8]}…). Đợi xong hoặc Stop trước."
+        )
+
+    pending = count_pending(batch_id)
+    if pending <= 0:
+        raise RuntimeError("Không còn cookie PENDING để check trong phiếu này")
+
+    workers = _clamp_workers(workers)
+    timeout = max(5, int(timeout or DEFAULT_TIMEOUT))
+
+    # Reset stop flag; keep historical kept/discarded for already-checked rows.
+    counts = _count_items_by_status(batch_id)
+    already_kept = int(counts.get("LIVE", 0))
+    already_failed = int(counts.get("ERROR", 0))
+    already_discarded = (
+        int(counts.get("HOLD", 0))
+        + int(counts.get("FREE", 0))
+        + int(counts.get("DEAD", 0))
+        + already_failed
+    )
+    already_done = sum(counts.values()) - pending
+
+    with db_conn() as conn:
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE check_batches
+                    SET status = 'queued',
+                        stop_requested = FALSE,
+                        finished_at = NULL,
+                        done = %s,
+                        kept = %s,
+                        discarded = %s,
+                        failed = %s,
+                        current_file = NULL,
+                        message = %s,
+                        updated_at = NOW()
+                    WHERE id = %s AND status <> 'running'
+                    """,
+                    (
+                        already_done,
+                        already_kept,
+                        already_discarded,
+                        already_failed,
+                        f"Chờ check · PENDING {pending}/{batch.get('total') or pending}",
+                        batch_id,
+                    ),
+                )
+                if cur.rowcount == 0:
+                    raise RuntimeError("Không start được (phiếu đang running?)")
+
+    with _lock:
+        _stop_flags[batch_id] = False
+
+    mode = start_batch_job(batch_id, timeout=timeout, workers=workers)
+    return {
+        "batch": get_batch(batch_id),
+        "workers": workers,
+        "timeout": timeout,
+        "runner": mode,
+        "pending": pending,
+    }
 
 
 def update_batch(
@@ -685,7 +919,11 @@ def _process_one_item(item: Dict[str, Any], timeout: int) -> Dict[str, Any]:
         return {"filename": filename, "action": "failed", "message": str(exc)}
 
 
-def _fetch_pending_items(batch_id: str) -> List[Dict[str, Any]]:
+def _fetch_pending_page(
+    batch_id: str, limit: int = CHECK_PAGE_SIZE
+) -> List[Dict[str, Any]]:
+    """Next page of PENDING items only — never load full 2k batch into RAM."""
+    lim = max(1, min(int(limit), 100))
     with db_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -695,8 +933,9 @@ def _fetch_pending_items(batch_id: str) -> List[Dict[str, Any]]:
                 WHERE batch_id = %s
                   AND status IN ('PENDING', 'CHECKING')
                 ORDER BY id ASC
+                LIMIT %s
                 """,
-                (batch_id,),
+                (batch_id, lim),
             )
             rows = []
             for r in cur.fetchall() or []:
@@ -711,40 +950,69 @@ def _fetch_pending_items(batch_id: str) -> List[Dict[str, Any]]:
             return rows
 
 
+def _batch_totals(batch_id: str) -> Dict[str, int]:
+    """total items + progress counters from DB."""
+    with db_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT total, done, kept, discarded, failed FROM check_batches WHERE id = %s",
+                (batch_id,),
+            )
+            row = cur.fetchone()
+            if not row:
+                return {"total": 0, "done": 0, "kept": 0, "discarded": 0, "failed": 0}
+            return {
+                "total": int(row[0] or 0),
+                "done": int(row[1] or 0),
+                "kept": int(row[2] or 0),
+                "discarded": int(row[3] or 0),
+                "failed": int(row[4] or 0),
+            }
+
+
 def process_batch(
     batch_id: str,
     timeout: int = DEFAULT_TIMEOUT,
     workers: int = DEFAULT_WORKERS,
 ) -> None:
     """
-    Heavy path — should run in a dedicated process (see start_batch_job).
-    All DB traffic uses the worker pool so user APIs keep a free API pool.
+    Heavy path — dedicated process. Reads PENDING pages from DB (safe for 2k+).
     """
     with use_worker_db():
         try:
             workers = _clamp_workers(workers)
             timeout = max(5, int(timeout or DEFAULT_TIMEOUT))
             ensure_batch_tables()
+
+            pending_at_start = count_pending(batch_id)
+            base = _batch_totals(batch_id)
+            batch_total = int(base["total"] or 0)
+            if batch_total <= 0:
+                batch_total = pending_at_start
+
             update_batch(
                 batch_id,
                 status="running",
-                message=f"BE check x{workers} · timeout {timeout}s · process riêng",
+                message=(
+                    f"BE check x{workers} · timeout {timeout}s · "
+                    f"PENDING {pending_at_start}/{batch_total}"
+                ),
             )
-            rows = _fetch_pending_items(batch_id)
-            total = len(rows)
-            update_batch(batch_id, total=total, done=0)
 
-            if total == 0:
+            if pending_at_start == 0:
                 update_batch(
                     batch_id,
                     status="done",
-                    message="Phiếu trống / không còn PENDING",
+                    message="Không còn PENDING để check",
                     finished=True,
                 )
                 return
 
-            kept = discarded = failed = 0
-            done = 0
+            kept = int(base["kept"] or 0)
+            discarded = int(base["discarded"] or 0)
+            failed = int(base["failed"] or 0)
+            done = int(base["done"] or 0)
+            checked_this_run = 0
             progress_lock = threading.Lock()
             flusher = _ProgressFlusher(batch_id)
             last_stop_check = 0.0
@@ -752,14 +1020,13 @@ def process_batch(
             def stop_now() -> bool:
                 nonlocal last_stop_check
                 now = time.time()
-                # Memory every time; DB every ~1.5s (cross-process stop).
                 if now - last_stop_check >= 1.5:
                     last_stop_check = now
                     return is_stop_requested(batch_id, force_db=True)
                 return is_stop_requested(batch_id, force_db=False)
 
             def on_result(res: Dict[str, Any]) -> None:
-                nonlocal kept, discarded, failed, done
+                nonlocal kept, discarded, failed, done, checked_this_run
                 with progress_lock:
                     action = res.get("action")
                     if action == "kept":
@@ -770,20 +1037,21 @@ def process_batch(
                         failed += 1
                         discarded += 1
                     done += 1
+                    checked_this_run += 1
                     flusher.touch(
                         done=done,
                         kept=kept,
                         discarded=discarded,
                         failed=failed,
                         current_file=res.get("filename"),
-                        message=f"[{done}/{total}] {res.get('filename')} → {res.get('action')}",
+                        message=(
+                            f"[{checked_this_run}/{pending_at_start}] "
+                            f"{res.get('filename')} → {res.get('action')}"
+                        ),
                     )
 
-            # One long-lived pool (not recreated every chunk) + small chunks to re-check stop.
-            chunk_size = max(workers * 2, workers)
-            idx = 0
             with ThreadPoolExecutor(max_workers=workers) as pool:
-                while idx < total:
+                while True:
                     if stop_now():
                         flusher.flush(
                             status="stopped",
@@ -791,44 +1059,52 @@ def process_batch(
                             kept=kept,
                             discarded=discarded,
                             failed=failed,
-                            message=f"Admin dừng tại {done}/{total}",
+                            message=(
+                                f"Admin dừng · đã check {checked_this_run}/"
+                                f"{pending_at_start} PENDING"
+                            ),
                             finished=True,
                         )
                         return
 
-                    chunk = rows[idx : idx + chunk_size]
-                    idx += len(chunk)
-                    futs = [
-                        pool.submit(_process_one_item, row, timeout) for row in chunk
-                    ]
-                    for fut in as_completed(futs):
-                        try:
-                            on_result(fut.result())
-                        except Exception as exc:
-                            on_result(
-                                {
-                                    "filename": "?",
-                                    "action": "failed",
-                                    "message": str(exc),
-                                }
+                    page = _fetch_pending_page(batch_id, CHECK_PAGE_SIZE)
+                    if not page:
+                        break
+
+                    # Process page in sub-chunks of worker size
+                    sub = max(workers, 1)
+                    for i in range(0, len(page), sub):
+                        if stop_now():
+                            flusher.flush(
+                                status="stopped",
+                                done=done,
+                                kept=kept,
+                                discarded=discarded,
+                                failed=failed,
+                                message=(
+                                    f"Admin dừng · đã check {checked_this_run}/"
+                                    f"{pending_at_start} PENDING"
+                                ),
+                                finished=True,
                             )
-                        if stop_now() and idx >= total:
-                            break
-
-                    if stop_now():
-                        flusher.flush(
-                            status="stopped",
-                            done=done,
-                            kept=kept,
-                            discarded=discarded,
-                            failed=failed,
-                            message=f"Admin dừng tại {done}/{total}",
-                            finished=True,
-                        )
-                        return
-
-                    # Tiny yield so OS can schedule API process / network stack.
-                    time.sleep(0.05)
+                            return
+                        chunk = page[i : i + sub]
+                        futs = [
+                            pool.submit(_process_one_item, row, timeout)
+                            for row in chunk
+                        ]
+                        for fut in as_completed(futs):
+                            try:
+                                on_result(fut.result())
+                            except Exception as exc:
+                                on_result(
+                                    {
+                                        "filename": "?",
+                                        "action": "failed",
+                                        "message": str(exc),
+                                    }
+                                )
+                        time.sleep(0.05)
 
             flusher.flush(
                 status="done",
@@ -837,7 +1113,10 @@ def process_batch(
                 discarded=discarded,
                 failed=failed,
                 current_file=None,
-                message=f"Xong. LIVE {kept} · loại {discarded} · lỗi {failed}",
+                message=(
+                    f"Xong. LIVE {kept} · loại {discarded} · lỗi {failed} · "
+                    f"check run {checked_this_run}"
+                ),
                 finished=True,
             )
         except Exception as exc:
@@ -945,22 +1224,12 @@ def create_batch_and_start(
     timeout: int = DEFAULT_TIMEOUT,
     workers: int = DEFAULT_WORKERS,
 ) -> Dict[str, Any]:
-    workers = _clamp_workers(workers)
-    timeout = max(5, int(timeout or DEFAULT_TIMEOUT))
+    """Legacy: create + start. Prefer create_batch + add_items + start_batch_check."""
     batch = create_batch(items, name=name)
     batch_id = batch["id"]
     if int(batch.get("total") or 0) == 0:
-        update_batch(
-            batch_id, status="done", message="Không có cookie hợp lệ", finished=True
-        )
-        return {"batch": get_batch(batch_id)}
-    mode = start_batch_job(batch_id, timeout=timeout, workers=workers)
-    return {
-        "batch": get_batch(batch_id),
-        "workers": workers,
-        "timeout": timeout,
-        "runner": mode,
-    }
+        return {"batch": get_batch(batch_id), "pending": 0}
+    return start_batch_check(batch_id, timeout=timeout, workers=workers)
 
 
 def mark_stale_batches() -> int:
