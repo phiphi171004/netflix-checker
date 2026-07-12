@@ -28,6 +28,7 @@ from checker.batches import (  # noqa: E402
     create_batch_and_start,
     DEFAULT_TIMEOUT,
     DEFAULT_WORKERS,
+    MAX_WORKERS,
     get_batch,
     get_batch_item,
     list_batch_items,
@@ -395,7 +396,7 @@ def admin_create_batch():
         except Exception:
             timeout = DEFAULT_TIMEOUT
         try:
-            workers = max(1, min(16, int(data.get("workers") or DEFAULT_WORKERS)))
+            workers = max(1, min(MAX_WORKERS, int(data.get("workers") or DEFAULT_WORKERS)))
         except Exception:
             workers = DEFAULT_WORKERS
         if not items:
@@ -410,7 +411,11 @@ def admin_create_batch():
                     "batch": result.get("batch"),
                     "workers": result.get("workers"),
                     "timeout": result.get("timeout"),
-                    "message": "Đã tạo phiếu — BE đang check nền. Tắt FE không ảnh hưởng.",
+                    "runner": result.get("runner"),
+                    "message": (
+                        "Đã tạo phiếu — check chạy process/pool riêng, "
+                        "API user vẫn ưu tiên. Tắt FE không ảnh hưởng."
+                    ),
                 }
             )
         except Exception as exc:
@@ -423,7 +428,7 @@ def admin_create_batch():
     except Exception:
         timeout = DEFAULT_TIMEOUT
     try:
-        workers = max(1, min(16, int(request.form.get("workers") or DEFAULT_WORKERS)))
+        workers = max(1, min(MAX_WORKERS, int(request.form.get("workers") or DEFAULT_WORKERS)))
     except Exception:
         workers = DEFAULT_WORKERS
 
@@ -453,7 +458,11 @@ def admin_create_batch():
                 "batch": result.get("batch"),
                 "workers": result.get("workers"),
                 "timeout": result.get("timeout"),
-                "message": "Đã tạo phiếu — BE đang check nền. Tắt FE không ảnh hưởng.",
+                "runner": result.get("runner"),
+                "message": (
+                    "Đã tạo phiếu — check chạy process/pool riêng, "
+                    "API user vẫn ưu tiên. Tắt FE không ảnh hưởng."
+                ),
             }
         )
     except Exception as exc:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import os
 import re
@@ -26,12 +27,21 @@ except ImportError:
 LIVE_STATUSES = frozenset({"LIVE"})
 OPTIONAL_FREE = frozenset()  # never keep FREE
 
-_pool = None
+# Dual pools so batch-check workers cannot exhaust connections used by user/admin APIs.
+# Without this, ThreadedConnectionPool.getconn() blocks forever under load → whole site hangs.
+# Each pool is (ThreadedConnectionPool, Semaphore) — semaphore gives getconn a real timeout.
+_api_pool = None  # type: ignore
+_worker_pool = None  # type: ignore
 _pool_lock = threading.Lock()
 _schema_ready = False
 _schema_lock = threading.Lock()
 _plans_cache: Dict[str, Any] = {"ts": 0.0, "data": []}
 _PLANS_TTL = 30.0
+
+# Default role for db_conn(); batch job sets "worker" so API keeps its own pool.
+_pool_role: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "db_pool_role", default="api"
+)
 
 
 def get_database_url() -> str:
@@ -60,62 +70,148 @@ def _normalize_dsn(url: str) -> str:
     return url
 
 
-def _get_pool():
-    global _pool
+def _env_int(name: str, default: int, lo: int, hi: int) -> int:
+    try:
+        return max(lo, min(hi, int(os.environ.get(name) or default)))
+    except Exception:
+        return default
+
+
+def _api_pool_max() -> int:
+    # Reserved for HTTP handlers — never shared with batch workers.
+    return _env_int("DB_POOL_API", 8, 2, 24)
+
+
+def _worker_pool_max() -> int:
+    # Batch check only; keep small so workers queue on DB instead of starving API.
+    return _env_int("DB_POOL_WORKER", 4, 1, 12)
+
+
+def _make_pool(maxconn: int) -> Tuple[Any, threading.BoundedSemaphore]:
     if psycopg2 is None or pool is None:
         raise RuntimeError("psycopg2-binary not installed")
     if not is_db_configured():
         raise RuntimeError(
             "DATABASE_URL missing or still has [YOUR-PASSWORD]. Edit .env."
         )
-    if _pool is not None:
-        return _pool
+    dsn = _normalize_dsn(get_database_url())
+    n = max(1, maxconn)
+    p = pool.ThreadedConnectionPool(minconn=1, maxconn=n, dsn=dsn)
+    # Cap concurrent borrowers so getconn never waits forever under load.
+    sem = threading.BoundedSemaphore(n)
+    return p, sem
+
+
+def _get_pool(role: Optional[str] = None) -> Tuple[Any, threading.BoundedSemaphore]:
+    """Return (pool, semaphore) for API or worker (lazy-init)."""
+    global _api_pool, _worker_pool
+    r = (role or _pool_role.get() or "api").lower()
+    if r not in {"api", "worker"}:
+        r = "api"
+
+    if r == "worker":
+        if _worker_pool is not None:
+            return _worker_pool
+        with _pool_lock:
+            if _worker_pool is None:
+                _worker_pool = _make_pool(_worker_pool_max())
+            return _worker_pool
+
+    if _api_pool is not None:
+        return _api_pool
     with _pool_lock:
-        if _pool is None:
-            dsn = _normalize_dsn(get_database_url())
-            # Reuse connections — avoids multi-second SSL handshake every click
-            _pool = pool.ThreadedConnectionPool(minconn=1, maxconn=8, dsn=dsn)
-        return _pool
+        if _api_pool is None:
+            _api_pool = _make_pool(_api_pool_max())
+        return _api_pool
 
 
 @contextmanager
-def db_conn():
-    p = _get_pool()
-    conn = p.getconn()
+def use_worker_db():
+    """Route all db_conn() calls in this context to the worker pool."""
+    token = _pool_role.set("worker")
     try:
-        yield conn
+        yield
     finally:
-        try:
-            if getattr(conn, "closed", 0) == 0:
-                status = conn.get_transaction_status()
-                if status != 0:  # not IDLE
-                    conn.rollback()
-        except Exception:
-            pass
-        try:
-            p.putconn(conn)
-        except Exception:
-            try:
-                conn.close()
-            except Exception:
-                pass
+        _pool_role.reset(token)
 
 
-def get_connection():
-    """Borrow from pool. Prefer db_conn(). Caller must put_connection()."""
-    return _get_pool().getconn()
-
-
-def put_connection(conn) -> None:
-    if conn is None:
-        return
+def _borrow_conn(
+    p: Any, sem: threading.BoundedSemaphore, timeout_sec: float = 8.0
+):
+    """
+    getconn with a real timeout via semaphore.
+    Stock ThreadedConnectionPool.getconn() blocks forever when exhausted —
+    that was the main cause of API hang during 200-cookie batches.
+    """
+    ok = sem.acquire(timeout=max(0.5, timeout_sec))
+    if not ok:
+        raise TimeoutError(
+            f"DB pool exhausted (waited {timeout_sec:.0f}s). "
+            "Retry shortly; batch workers use a separate pool."
+        )
     try:
-        _get_pool().putconn(conn)
+        return p.getconn()
+    except Exception:
+        sem.release()
+        raise
+
+
+def _return_conn(p: Any, sem: threading.BoundedSemaphore, conn: Any) -> None:
+    try:
+        if getattr(conn, "closed", 0) == 0:
+            status = conn.get_transaction_status()
+            if status != 0:  # not IDLE
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+        p.putconn(conn)
     except Exception:
         try:
             conn.close()
         except Exception:
             pass
+    finally:
+        try:
+            sem.release()
+        except Exception:
+            pass
+
+
+@contextmanager
+def db_conn(role: Optional[str] = None, timeout_sec: Optional[float] = None):
+    """
+    Borrow a pooled connection.
+    role: 'api' | 'worker' | None (use context / default api)
+    timeout_sec: max wait for a free connection (default: api 5s, worker 15s)
+    """
+    r = (role or _pool_role.get() or "api").lower()
+    if r not in {"api", "worker"}:
+        r = "api"
+    if timeout_sec is None:
+        timeout_sec = 5.0 if r == "api" else 15.0
+
+    p, sem = _get_pool(r)
+    conn = _borrow_conn(p, sem, timeout_sec=timeout_sec)
+    try:
+        yield conn
+    finally:
+        _return_conn(p, sem, conn)
+
+
+def get_connection(role: Optional[str] = None):
+    """Borrow from pool. Prefer db_conn(). Caller must put_connection()."""
+    r = (role or _pool_role.get() or "api").lower()
+    p, sem = _get_pool(r)
+    return _borrow_conn(p, sem, timeout_sec=5.0 if r == "api" else 15.0)
+
+
+def put_connection(conn, role: Optional[str] = None) -> None:
+    if conn is None:
+        return
+    r = (role or _pool_role.get() or "api").lower()
+    p, sem = _get_pool(r)
+    _return_conn(p, sem, conn)
 
 
 def init_db() -> None:

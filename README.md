@@ -99,7 +99,7 @@ NEXT_PUBLIC_API_BASE=https://your-backend.onrender.com
 | **Root Directory** | `backend` |
 | **Runtime** | Python 3 |
 | **Build Command** | `pip install -r requirements.txt` |
-| **Start Command** | `gunicorn app:app --bind 0.0.0.0:$PORT --workers 1 --threads 8 --timeout 300` |
+| **Start Command** | `gunicorn app:app --bind 0.0.0.0:$PORT --workers 1 --threads 16 --timeout 300` |
 | **Instance type** | Free (hoặc Starter) |
 
 > **Bắt buộc `--workers 1`**: token admin + job check chạy trong process (thread). Nhiều worker sẽ mất session / job.
@@ -111,7 +111,11 @@ NEXT_PUBLIC_API_BASE=https://your-backend.onrender.com
 | `DATABASE_URL` | Connection string Supabase (pooler `:6543`, URL-encode password nếu có ký tự đặc biệt) |
 | `ADMIN_PASSWORD` | password đăng nhập admin |
 | `ADMIN_SECRET` | chuỗi ngẫu nhiên dài (session/token) |
-| `CHECK_WORKERS` | `4` (free tier đừng set quá cao) |
+| `CHECK_WORKERS` | `3` (free tier đừng set cao — check chạy process riêng) |
+| `CHECK_WORKERS_MAX` | `4` (trần cứng, kể cả khi admin gửi workers lớn) |
+| `CHECK_USE_PROCESS` | `1` (tách process check khỏi API — tránh lag user) |
+| `DB_POOL_API` | `8` (pool DB dành riêng HTTP API) |
+| `DB_POOL_WORKER` | `4` (pool DB dành riêng batch check) |
 | `CHECK_TIMEOUT` | `10` |
 | `CORS_ORIGINS` | URL FE, vd `https://xxx.vercel.app` hoặc `*` tạm thời |
 

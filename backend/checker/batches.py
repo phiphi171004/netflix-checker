@@ -3,102 +3,189 @@ Batch / "phiếu hàng" model:
   - Admin tạo 1 phiếu (batch) kèm list cookie tại thời điểm upload
   - BE check nền từng item, update liên tục vào DB
   - FE chỉ poll — tắt/mở không ảnh hưởng job
+
+Performance (tránh lag/fail API khi check 200 cookie):
+  - Job chạy process riêng (không chia GIL/thread pool với Flask)
+  - Pool DB worker tách khỏi pool API
+  - Progress ghi DB debounce; bỏ UPDATE "CHECKING" mỗi item
+  - Cap workers + chỉ 1 batch chạy tại 1 thời điểm
 """
 
 from __future__ import annotations
 
+import multiprocessing
 import os
 import secrets
 import threading
+import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from .db import (
+    content_hash,
     db_conn,
+    extract_netscape_for_storage,
     init_db,
     is_db_configured,
-    put_connection,
-    get_connection,
-    content_hash,
-    extract_netscape_for_storage,
     upsert_live_cookie,
-    invalidate_plans_cache,
+    use_worker_db,
 )
 from .service import check_cookie_content, quick_status_from_result
 
-DEFAULT_WORKERS = max(1, min(12, int(os.environ.get("CHECK_WORKERS") or 6)))
+# Keep modest defaults: high concurrency was starving API + DB on free/small hosts.
+DEFAULT_WORKERS = max(1, min(6, int(os.environ.get("CHECK_WORKERS") or 3)))
 DEFAULT_TIMEOUT = max(5, int(os.environ.get("CHECK_TIMEOUT") or 10))
+# Hard ceiling even if admin UI/API asks for more.
+MAX_WORKERS = max(1, min(8, int(os.environ.get("CHECK_WORKERS_MAX") or 4)))
+# How often to flush batch progress counters to Postgres (seconds / items).
+PROGRESS_FLUSH_SEC = float(os.environ.get("CHECK_PROGRESS_FLUSH_SEC") or 1.5)
+PROGRESS_FLUSH_EVERY = max(1, int(os.environ.get("CHECK_PROGRESS_FLUSH_EVERY") or 5))
+# Run batch in a separate OS process so Flask stays responsive (1=on, 0=thread fallback).
+USE_PROCESS = str(os.environ.get("CHECK_USE_PROCESS") or "1").strip().lower() not in {
+    "0",
+    "false",
+    "no",
+    "off",
+}
 
 _stop_flags: Dict[str, bool] = {}
 _lock = threading.Lock()
 _mem: Dict[str, Dict[str, Any]] = {}
+_batch_tables_ready = False
+_batch_tables_lock = threading.Lock()
+# Serialize batch runners in the API process (queue next after current).
+_runner_guard = threading.Lock()
+_active_runner: Optional[Any] = None  # Process | Thread
 
 
 def _now():
     return datetime.now(timezone.utc)
 
 
+def _clamp_workers(workers: Optional[int]) -> int:
+    try:
+        w = int(workers if workers is not None else DEFAULT_WORKERS)
+    except Exception:
+        w = DEFAULT_WORKERS
+    return max(1, min(w, MAX_WORKERS))
+
+
 def request_stop(batch_id: str) -> None:
+    """Stop works across process boundary via DB flag."""
     with _lock:
         _stop_flags[batch_id] = True
         if batch_id in _mem:
             _mem[batch_id]["stop_requested"] = True
+    try:
+        with db_conn(role="api") as conn:
+            with conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        UPDATE check_batches
+                        SET stop_requested = TRUE,
+                            message = CASE
+                                WHEN COALESCE(message, '') LIKE '%stop requested%' THEN message
+                                ELSE COALESCE(message, '') || ' · stop requested'
+                            END,
+                            updated_at = NOW()
+                        WHERE id = %s AND status IN ('running', 'queued')
+                        """,
+                        (batch_id,),
+                    )
+    except Exception:
+        pass
 
 
-def is_stop_requested(batch_id: str) -> bool:
+def is_stop_requested(batch_id: str, force_db: bool = False) -> bool:
     with _lock:
-        return bool(_stop_flags.get(batch_id))
+        if _stop_flags.get(batch_id):
+            return True
+    if not force_db:
+        # Cheap path: memory only (same process). Cross-process checks use force_db / periodic.
+        return False
+    try:
+        with db_conn(role="worker", timeout_sec=3.0) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT stop_requested FROM check_batches WHERE id = %s",
+                    (batch_id,),
+                )
+                row = cur.fetchone()
+                if row and row[0]:
+                    with _lock:
+                        _stop_flags[batch_id] = True
+                    return True
+    except Exception:
+        pass
+    return False
 
 
 def ensure_batch_tables() -> None:
-    init_db()
-    sql = """
-    CREATE TABLE IF NOT EXISTS check_batches (
-        id              TEXT PRIMARY KEY,
-        name            TEXT,
-        status          TEXT NOT NULL DEFAULT 'queued',
-        total           INT NOT NULL DEFAULT 0,
-        done            INT NOT NULL DEFAULT 0,
-        kept            INT NOT NULL DEFAULT 0,
-        discarded       INT NOT NULL DEFAULT 0,
-        failed          INT NOT NULL DEFAULT 0,
-        current_file    TEXT,
-        message         TEXT,
-        created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        finished_at     TIMESTAMPTZ
-    );
+    """Create batch tables once per process (not on every list/get)."""
+    global _batch_tables_ready
+    if _batch_tables_ready:
+        return
+    with _batch_tables_lock:
+        if _batch_tables_ready:
+            return
+        init_db()
+        sql = """
+        CREATE TABLE IF NOT EXISTS check_batches (
+            id              TEXT PRIMARY KEY,
+            name            TEXT,
+            status          TEXT NOT NULL DEFAULT 'queued',
+            total           INT NOT NULL DEFAULT 0,
+            done            INT NOT NULL DEFAULT 0,
+            kept            INT NOT NULL DEFAULT 0,
+            discarded       INT NOT NULL DEFAULT 0,
+            failed          INT NOT NULL DEFAULT 0,
+            current_file    TEXT,
+            message         TEXT,
+            stop_requested  BOOLEAN NOT NULL DEFAULT FALSE,
+            created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            finished_at     TIMESTAMPTZ
+        );
 
-    CREATE TABLE IF NOT EXISTS check_batch_items (
-        id              BIGSERIAL PRIMARY KEY,
-        batch_id        TEXT NOT NULL REFERENCES check_batches(id) ON DELETE CASCADE,
-        filename        TEXT,
-        cookie_content  TEXT NOT NULL,
-        content_hash    TEXT,
-        status          TEXT NOT NULL DEFAULT 'PENDING',
-        status_label    TEXT,
-        email           TEXT,
-        plan            TEXT,
-        country         TEXT,
-        message         TEXT,
-        checked_at      TIMESTAMPTZ,
-        created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
-    );
+        CREATE TABLE IF NOT EXISTS check_batch_items (
+            id              BIGSERIAL PRIMARY KEY,
+            batch_id        TEXT NOT NULL REFERENCES check_batches(id) ON DELETE CASCADE,
+            filename        TEXT,
+            cookie_content  TEXT NOT NULL,
+            content_hash    TEXT,
+            status          TEXT NOT NULL DEFAULT 'PENDING',
+            status_label    TEXT,
+            email           TEXT,
+            plan            TEXT,
+            country         TEXT,
+            message         TEXT,
+            checked_at      TIMESTAMPTZ,
+            created_at      TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            updated_at      TIMESTAMPTZ NOT NULL DEFAULT NOW()
+        );
 
-    CREATE INDEX IF NOT EXISTS idx_batch_items_batch_id
-        ON check_batch_items (batch_id);
-    CREATE INDEX IF NOT EXISTS idx_batch_items_status
-        ON check_batch_items (status);
-    CREATE INDEX IF NOT EXISTS idx_batches_created
-        ON check_batches (created_at DESC);
-    """
-    with db_conn() as conn:
-        with conn:
-            with conn.cursor() as cur:
-                cur.execute(sql)
+        CREATE INDEX IF NOT EXISTS idx_batch_items_batch_id
+            ON check_batch_items (batch_id);
+        CREATE INDEX IF NOT EXISTS idx_batch_items_status
+            ON check_batch_items (status);
+        CREATE INDEX IF NOT EXISTS idx_batches_created
+            ON check_batches (created_at DESC);
+        """
+        with db_conn() as conn:
+            with conn:
+                with conn.cursor() as cur:
+                    cur.execute(sql)
+                    # Existing DBs created before stop_requested column
+                    cur.execute(
+                        """
+                        ALTER TABLE check_batches
+                        ADD COLUMN IF NOT EXISTS stop_requested BOOLEAN NOT NULL DEFAULT FALSE
+                        """
+                    )
+        _batch_tables_ready = True
 
 
 def _pct(done: int, total: int) -> int:
@@ -192,6 +279,8 @@ def create_batch(
 
 def update_batch(
     batch_id: str,
+    *,
+    write_db: bool = True,
     **fields: Any,
 ) -> None:
     allowed = {
@@ -223,6 +312,9 @@ def update_batch(
         d = int(m.get("done") or 0)
         m["percent"] = _pct(d, t)
 
+    if not write_db:
+        return
+
     sql_extra = ""
     if finished:
         sql_extra = ", finished_at = NOW()"
@@ -237,6 +329,41 @@ def update_batch(
         with conn:
             with conn.cursor() as cur:
                 cur.execute(sql, vals)
+
+
+class _ProgressFlusher:
+    """Memory-first counters; flush to DB every N items or every few seconds."""
+
+    def __init__(self, batch_id: str):
+        self.batch_id = batch_id
+        self._lock = threading.Lock()
+        self._since_flush = 0
+        self._last_flush = time.time()
+        self._pending: Dict[str, Any] = {}
+
+    def touch(self, **fields: Any) -> None:
+        with self._lock:
+            self._pending.update(fields)
+            self._since_flush += 1
+            now = time.time()
+            should = (
+                self._since_flush >= PROGRESS_FLUSH_EVERY
+                or (now - self._last_flush) >= PROGRESS_FLUSH_SEC
+            )
+        # Always refresh in-process memory immediately
+        update_batch(self.batch_id, write_db=False, **fields)
+        if should:
+            self.flush()
+
+    def flush(self, **extra: Any) -> None:
+        with self._lock:
+            payload = dict(self._pending)
+            payload.update(extra)
+            self._pending.clear()
+            self._since_flush = 0
+            self._last_flush = time.time()
+        if payload:
+            update_batch(self.batch_id, write_db=True, **payload)
 
 
 def get_batch(batch_id: str) -> Optional[Dict[str, Any]]:
@@ -279,12 +406,28 @@ def get_batch(batch_id: str) -> Optional[Dict[str, Any]]:
                 if data.get(k) is not None and hasattr(data[k], "isoformat"):
                     data[k] = data[k].isoformat()
 
-    # Prefer in-memory if job still running in this process
-    if mem and str(mem.get("status") or "").lower() in {"running", "queued"}:
-        out = dict(mem)
-        out["percent"] = _pct(int(out.get("done") or 0), int(out.get("total") or 0))
-        out.setdefault("name", data.get("name"))
-        return out
+    # Prefer in-memory only when it is *ahead* of DB (same-process thread + debounce).
+    # When job runs in a child process, parent _mem stays stale — always trust DB.
+    if mem:
+        mem_done = int(mem.get("done") or 0)
+        db_done = int(data.get("done") or 0)
+        mem_st = str(mem.get("status") or "").lower()
+        if mem_done > db_done and mem_st in {"running", "queued"}:
+            out = dict(data)
+            for k in (
+                "status",
+                "total",
+                "done",
+                "kept",
+                "discarded",
+                "failed",
+                "current_file",
+                "message",
+            ):
+                if k in mem and mem[k] is not None:
+                    out[k] = mem[k]
+            out["percent"] = _pct(int(out.get("done") or 0), int(out.get("total") or 0))
+            return out
 
     data["percent"] = _pct(int(data.get("done") or 0), int(data.get("total") or 0))
     return data
@@ -469,16 +612,12 @@ def _should_keep(status_row: Dict[str, Any]) -> bool:
 
 
 def _process_one_item(item: Dict[str, Any], timeout: int) -> Dict[str, Any]:
+    """One cookie check. DB writes use worker pool; no intermediate CHECKING row."""
     item_id = item["id"]
     filename = item.get("filename") or f"#{item_id}"
     content = item.get("cookie_content") or ""
     try:
-        _set_item(
-            item_id,
-            status="CHECKING",
-            status_label="CHECKING...",
-            message="BE đang check Netflix",
-        )
+        # Network-bound; do not hold a DB connection while waiting on Netflix.
         result = check_cookie_content(
             content,
             make_nftoken=False,
@@ -497,7 +636,6 @@ def _process_one_item(item: Dict[str, Any], timeout: int) -> Dict[str, Any]:
                 message=status_row.get("message") or "Kept",
                 checked_at=_now(),
             )
-            # promote to global live catalog for user page
             try:
                 upsert_live_cookie(
                     {
@@ -514,7 +652,6 @@ def _process_one_item(item: Dict[str, Any], timeout: int) -> Dict[str, Any]:
             except Exception:
                 pass
             return {"filename": filename, "action": "kept", "status": "LIVE"}
-        # discard HOLD/FREE/DEAD — keep row in batch with final status for history
         final_st = (status_row.get("status") or "DEAD").upper()
         if final_st not in {"HOLD", "FREE", "DEAD", "ERROR"}:
             final_st = "DEAD"
@@ -535,13 +672,16 @@ def _process_one_item(item: Dict[str, Any], timeout: int) -> Dict[str, Any]:
             "message": status_row.get("message"),
         }
     except Exception as exc:
-        _set_item(
-            item_id,
-            status="ERROR",
-            status_label="ERROR",
-            message=str(exc),
-            checked_at=_now(),
-        )
+        try:
+            _set_item(
+                item_id,
+                status="ERROR",
+                status_label="ERROR",
+                message=str(exc),
+                checked_at=_now(),
+            )
+        except Exception:
+            pass
         return {"filename": filename, "action": "failed", "message": str(exc)}
 
 
@@ -553,6 +693,7 @@ def _fetch_pending_items(batch_id: str) -> List[Dict[str, Any]]:
                 SELECT id, filename, cookie_content, status
                 FROM check_batch_items
                 WHERE batch_id = %s
+                  AND status IN ('PENDING', 'CHECKING')
                 ORDER BY id ASC
                 """,
                 (batch_id,),
@@ -575,123 +716,227 @@ def process_batch(
     timeout: int = DEFAULT_TIMEOUT,
     workers: int = DEFAULT_WORKERS,
 ) -> None:
-    try:
-        workers = max(1, min(int(workers or DEFAULT_WORKERS), 16))
-        timeout = max(5, int(timeout or DEFAULT_TIMEOUT))
-        update_batch(
-            batch_id,
-            status="running",
-            message=f"BE check song song x{workers} · timeout {timeout}s",
-        )
-        rows = _fetch_pending_items(batch_id)
-        total = len(rows)
-        update_batch(batch_id, total=total, done=0)
-
-        if total == 0:
+    """
+    Heavy path — should run in a dedicated process (see start_batch_job).
+    All DB traffic uses the worker pool so user APIs keep a free API pool.
+    """
+    with use_worker_db():
+        try:
+            workers = _clamp_workers(workers)
+            timeout = max(5, int(timeout or DEFAULT_TIMEOUT))
+            ensure_batch_tables()
             update_batch(
                 batch_id,
+                status="running",
+                message=f"BE check x{workers} · timeout {timeout}s · process riêng",
+            )
+            rows = _fetch_pending_items(batch_id)
+            total = len(rows)
+            update_batch(batch_id, total=total, done=0)
+
+            if total == 0:
+                update_batch(
+                    batch_id,
+                    status="done",
+                    message="Phiếu trống / không còn PENDING",
+                    finished=True,
+                )
+                return
+
+            kept = discarded = failed = 0
+            done = 0
+            progress_lock = threading.Lock()
+            flusher = _ProgressFlusher(batch_id)
+            last_stop_check = 0.0
+
+            def stop_now() -> bool:
+                nonlocal last_stop_check
+                now = time.time()
+                # Memory every time; DB every ~1.5s (cross-process stop).
+                if now - last_stop_check >= 1.5:
+                    last_stop_check = now
+                    return is_stop_requested(batch_id, force_db=True)
+                return is_stop_requested(batch_id, force_db=False)
+
+            def on_result(res: Dict[str, Any]) -> None:
+                nonlocal kept, discarded, failed, done
+                with progress_lock:
+                    action = res.get("action")
+                    if action == "kept":
+                        kept += 1
+                    elif action == "discarded":
+                        discarded += 1
+                    else:
+                        failed += 1
+                        discarded += 1
+                    done += 1
+                    flusher.touch(
+                        done=done,
+                        kept=kept,
+                        discarded=discarded,
+                        failed=failed,
+                        current_file=res.get("filename"),
+                        message=f"[{done}/{total}] {res.get('filename')} → {res.get('action')}",
+                    )
+
+            # One long-lived pool (not recreated every chunk) + small chunks to re-check stop.
+            chunk_size = max(workers * 2, workers)
+            idx = 0
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                while idx < total:
+                    if stop_now():
+                        flusher.flush(
+                            status="stopped",
+                            done=done,
+                            kept=kept,
+                            discarded=discarded,
+                            failed=failed,
+                            message=f"Admin dừng tại {done}/{total}",
+                            finished=True,
+                        )
+                        return
+
+                    chunk = rows[idx : idx + chunk_size]
+                    idx += len(chunk)
+                    futs = [
+                        pool.submit(_process_one_item, row, timeout) for row in chunk
+                    ]
+                    for fut in as_completed(futs):
+                        try:
+                            on_result(fut.result())
+                        except Exception as exc:
+                            on_result(
+                                {
+                                    "filename": "?",
+                                    "action": "failed",
+                                    "message": str(exc),
+                                }
+                            )
+                        if stop_now() and idx >= total:
+                            break
+
+                    if stop_now():
+                        flusher.flush(
+                            status="stopped",
+                            done=done,
+                            kept=kept,
+                            discarded=discarded,
+                            failed=failed,
+                            message=f"Admin dừng tại {done}/{total}",
+                            finished=True,
+                        )
+                        return
+
+                    # Tiny yield so OS can schedule API process / network stack.
+                    time.sleep(0.05)
+
+            flusher.flush(
                 status="done",
-                message="Phiếu trống",
+                done=done,
+                kept=kept,
+                discarded=discarded,
+                failed=failed,
+                current_file=None,
+                message=f"Xong. LIVE {kept} · loại {discarded} · lỗi {failed}",
                 finished=True,
             )
-            return
-
-        kept = discarded = failed = 0
-        done = 0
-        progress_lock = threading.Lock()
-
-        def on_result(res: Dict[str, Any]) -> None:
-            nonlocal kept, discarded, failed, done
-            with progress_lock:
-                action = res.get("action")
-                if action == "kept":
-                    kept += 1
-                elif action == "discarded":
-                    discarded += 1
-                else:
-                    failed += 1
-                    discarded += 1
-                done += 1
+        except Exception as exc:
+            try:
                 update_batch(
                     batch_id,
-                    done=done,
-                    kept=kept,
-                    discarded=discarded,
-                    failed=failed,
-                    current_file=res.get("filename"),
-                    message=f"[{done}/{total}] {res.get('filename')} → {res.get('action')}",
-                )
-
-        batch_size = max(workers * 2, workers)
-        idx = 0
-        while idx < total:
-            if is_stop_requested(batch_id):
-                update_batch(
-                    batch_id,
-                    status="stopped",
-                    done=done,
-                    kept=kept,
-                    discarded=discarded,
-                    failed=failed,
-                    message=f"Admin dừng tại {done}/{total}",
+                    status="error",
+                    message=f"Job lỗi: {exc}",
                     finished=True,
                 )
-                return
-            chunk = rows[idx : idx + batch_size]
-            idx += len(chunk)
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                futs = [pool.submit(_process_one_item, row, timeout) for row in chunk]
-                for fut in as_completed(futs):
-                    try:
-                        on_result(fut.result())
-                    except Exception as exc:
-                        on_result({"filename": "?", "action": "failed", "message": str(exc)})
-            if is_stop_requested(batch_id):
-                update_batch(
-                    batch_id,
-                    status="stopped",
-                    done=done,
-                    kept=kept,
-                    discarded=discarded,
-                    failed=failed,
-                    message=f"Admin dừng tại {done}/{total}",
-                    finished=True,
-                )
-                return
+            except Exception:
+                pass
+            traceback.print_exc()
 
-        update_batch(
-            batch_id,
-            status="done",
-            done=total,
-            kept=kept,
-            discarded=discarded,
-            failed=failed,
-            current_file=None,
-            message=f"Xong. LIVE {kept} · loại {discarded} · lỗi {failed}",
-            finished=True,
-        )
-    except Exception as exc:
-        update_batch(
-            batch_id,
-            status="error",
-            message=f"Job lỗi: {exc}",
-            finished=True,
-        )
+
+def _process_batch_entry(
+    batch_id: str, timeout: int, workers: int
+) -> None:
+    """Entry for multiprocessing spawn (fresh interpreter)."""
+    try:
+        # Child process: load env if parent used dotenv file.
+        try:
+            from dotenv import load_dotenv
+
+            load_dotenv()
+        except Exception:
+            pass
+        process_batch(batch_id, timeout=timeout, workers=workers)
+    except Exception:
         traceback.print_exc()
 
 
-def start_batch_thread(
+def _run_batch_serialized(
+    batch_id: str, timeout: int, workers: int
+) -> None:
+    """
+    Ensure only one batch runner at a time inside the API process supervisor.
+    Next phiếu waits in queue (status stays queued until this starts).
+    """
+    global _active_runner
+    with _runner_guard:
+        try:
+            process_batch(batch_id, timeout=timeout, workers=workers)
+        finally:
+            with _lock:
+                if _active_runner is not None and getattr(
+                    _active_runner, "name", ""
+                ).endswith(batch_id[:8]):
+                    _active_runner = None
+
+
+def start_batch_job(
     batch_id: str,
     timeout: int = DEFAULT_TIMEOUT,
     workers: int = DEFAULT_WORKERS,
-) -> None:
+) -> str:
+    """
+    Start batch off the request path.
+    Returns mode: 'process' | 'thread'.
+    """
+    global _active_runner
+    workers = _clamp_workers(workers)
+    timeout = max(5, int(timeout or DEFAULT_TIMEOUT))
+
+    if USE_PROCESS:
+        try:
+            ctx = multiprocessing.get_context("spawn")
+            p = ctx.Process(
+                target=_process_batch_entry,
+                args=(batch_id, timeout, workers),
+                name=f"batch-{batch_id[:8]}",
+                daemon=True,
+            )
+            p.start()
+            with _lock:
+                _active_runner = p
+            return "process"
+        except Exception as exc:
+            print(f"[batch] process start failed ({exc}); fallback thread")
+
     t = threading.Thread(
-        target=process_batch,
+        target=_run_batch_serialized,
         args=(batch_id, timeout, workers),
         name=f"batch-{batch_id[:8]}",
         daemon=True,
     )
     t.start()
+    with _lock:
+        _active_runner = t
+    return "thread"
+
+
+# Back-compat alias
+def start_batch_thread(
+    batch_id: str,
+    timeout: int = DEFAULT_TIMEOUT,
+    workers: int = DEFAULT_WORKERS,
+) -> None:
+    start_batch_job(batch_id, timeout=timeout, workers=workers)
 
 
 def create_batch_and_start(
@@ -700,16 +945,21 @@ def create_batch_and_start(
     timeout: int = DEFAULT_TIMEOUT,
     workers: int = DEFAULT_WORKERS,
 ) -> Dict[str, Any]:
+    workers = _clamp_workers(workers)
+    timeout = max(5, int(timeout or DEFAULT_TIMEOUT))
     batch = create_batch(items, name=name)
     batch_id = batch["id"]
     if int(batch.get("total") or 0) == 0:
-        update_batch(batch_id, status="done", message="Không có cookie hợp lệ", finished=True)
+        update_batch(
+            batch_id, status="done", message="Không có cookie hợp lệ", finished=True
+        )
         return {"batch": get_batch(batch_id)}
-    start_batch_thread(batch_id, timeout=timeout, workers=workers)
+    mode = start_batch_job(batch_id, timeout=timeout, workers=workers)
     return {
         "batch": get_batch(batch_id),
         "workers": workers,
         "timeout": timeout,
+        "runner": mode,
     }
 
 

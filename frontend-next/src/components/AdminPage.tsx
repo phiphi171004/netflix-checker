@@ -212,7 +212,8 @@ export default function AdminPage() {
       files.forEach((f) => fd.append("files", f, f.name));
       if (batchName.trim()) fd.append("name", batchName.trim());
       fd.append("timeout", "10");
-      fd.append("workers", "6");
+      // Cap is enforced by BE (CHECK_WORKERS_MAX); keep modest so API stays snappy.
+      fd.append("workers", "3");
       const data = await api<{ batch?: Batch }>("/api/admin/batches", {
         method: "POST",
         token,

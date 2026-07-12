@@ -7,7 +7,9 @@ services:
     rootDir: backend
     plan: free
     buildCommand: pip install -r requirements.txt
-    startCommand: gunicorn app:app --bind 0.0.0.0:$PORT --workers 1 --threads 8 --timeout 300
+    # More threads for concurrent user/admin HTTP while batch runs in a child process.
+    # Keep --workers 1 (in-process admin tokens + single supervisor).
+    startCommand: gunicorn app:app --bind 0.0.0.0:$PORT --workers 1 --threads 16 --timeout 300
     healthCheckPath: /api/health
     envVars:
       - key: PYTHON_VERSION
@@ -19,8 +21,16 @@ services:
       - key: ADMIN_SECRET
         generateValue: true
       - key: CHECK_WORKERS
+        value: "3"
+      - key: CHECK_WORKERS_MAX
         value: "4"
+      - key: CHECK_USE_PROCESS
+        value: "1"
       - key: CHECK_TIMEOUT
         value: "10"
+      - key: DB_POOL_API
+        value: "8"
+      - key: DB_POOL_WORKER
+        value: "4"
       - key: CORS_ORIGINS
         sync: false
