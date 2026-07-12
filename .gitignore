@@ -29,15 +29,11 @@ frontend-next/.vercel/
 frontend-next/*.tsbuildinfo
 frontend-next/next-env.d.ts
 
-# ── Runtime data (cookies, check results) ──────────────────
-cookies/*
-!cookies/.gitkeep
-output/*
-!output/.gitkeep
-failed/*
-!failed/.gitkeep
-broken/*
-!broken/.gitkeep
+# ── Local runtime (CLI may recreate; web uses Supabase) ────
+cookies/
+output/
+failed/
+broken/
 
 # ── OS / IDE / logs ────────────────────────────────────────
 .DS_Store

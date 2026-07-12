@@ -1,7 +1,9 @@
 # Netflix Cookie Checker
 
-FE (Next.js) + BE (Flask) + optional CLI.  
+FE (Next.js) + BE (Flask) + Supabase.  
 **Chỉ dùng cookie tài khoản bạn sở hữu / được phép kiểm tra.**
+
+Cookie live được lưu trong **database** (không lưu folder local).
 
 ## Cấu trúc
 
@@ -13,15 +15,12 @@ backend/            ← API Flask + job nền + Supabase
   requirements.txt
   start_backend.bat
 
-frontend-next/      ← Next.js 15 (user + admin)
-  src/app/          ← /  ·  /admin
+frontend-next/      ← Next.js 15
+  src/app/          ← / (user)  ·  /admin
   src/components/
   src/lib/
   .env.example
   start_frontend.bat
-
-checker/            ← CLI checker (main.py)
-cookies/            ← bỏ file cookie vào đây (CLI)
 ```
 
 ## Chạy local
@@ -54,13 +53,15 @@ npm run dev
 
 Hoặc: `backend\start_backend.bat` + `frontend-next\start_frontend.bat`.
 
-### 3) CLI (tuỳ chọn)
+## Flow
 
-```bash
-# venv + pip install -r requirements.txt
-# bỏ cookie vào cookies/
-python main.py
-```
+| Ai | Làm gì |
+|----|--------|
+| **Admin** | Upload list cookie → BE tạo phiếu → check nền → **LIVE** vào DB |
+| **User** | Xem catalog LIVE · tạo login link · xem cookie từ DB |
+| **HOLD / FREE / DEAD** | Không lưu catalog user |
+
+Tắt FE **không** dừng job check trên BE.
 
 ## Env
 
@@ -83,8 +84,8 @@ CHECKER_PORT=5050
 NEXT_PUBLIC_API_BASE=http://127.0.0.1:5050
 ```
 
-## Lưu ý bảo mật
+## Bảo mật
 
 - Không commit `.env` / cookie thật
-- Repo chỉ chứa `.env.example`
-- Tắt FE **không** dừng job check trên BE
+- Repo chỉ có `.env.example`
+- Cookie runtime local (`cookies/`, `output/`, …) bị ignore — web lưu DB
