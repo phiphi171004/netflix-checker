@@ -1,0 +1,6 @@
+# Optional proxies (one per line). Leave empty to use direct connection.
+# Examples:
+# ip:port
+# user:pass@ip:port
+# http://user:pass@ip:port
+# socks5://user:pass@ip:port
