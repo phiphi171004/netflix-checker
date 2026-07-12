@@ -169,10 +169,39 @@ def api_live_accounts():
                 "total": data.get("total") or 0,
                 "plans": data.get("plans") or [],
                 "count": len(data.get("rows") or []),
+                "cached": bool(data.get("cached")),
             }
         )
+    except TimeoutError as exc:
+        # Under heavy batch check — prefer fast 503 over 50s hang
+        return (
+            jsonify(
+                {
+                    "ok": False,
+                    "error": str(exc) or "DB bận — thử lại sau vài giây",
+                    "rows": [],
+                    "total": 0,
+                    "busy": True,
+                }
+            ),
+            503,
+            {"Retry-After": "3"},
+        )
     except Exception as exc:
-        return jsonify({"ok": False, "error": str(exc), "rows": [], "total": 0}), 500
+        err = str(exc)
+        busy = "pool exhausted" in err.lower() or "timeout" in err.lower()
+        return (
+            jsonify(
+                {
+                    "ok": False,
+                    "error": err,
+                    "rows": [],
+                    "total": 0,
+                    "busy": busy,
+                }
+            ),
+            503 if busy else 500,
+        )
 
 
 @app.get("/api/live-accounts/<int:account_id>/cookie")

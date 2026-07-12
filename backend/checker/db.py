@@ -79,12 +79,13 @@ def _env_int(name: str, default: int, lo: int, hi: int) -> int:
 
 def _api_pool_max() -> int:
     # Reserved for HTTP handlers — never shared with batch workers.
-    return _env_int("DB_POOL_API", 8, 2, 24)
+    # Keep modest: Supabase free pooler has limited concurrent clients.
+    return _env_int("DB_POOL_API", 6, 2, 24)
 
 
 def _worker_pool_max() -> int:
-    # Batch check only; keep small so workers queue on DB instead of starving API.
-    return _env_int("DB_POOL_WORKER", 4, 1, 12)
+    # Batch check only — must stay low so Supabase + CPU remain free for API.
+    return _env_int("DB_POOL_WORKER", 2, 1, 8)
 
 
 def _make_pool(maxconn: int) -> Tuple[Any, threading.BoundedSemaphore]:
@@ -189,11 +190,19 @@ def db_conn(role: Optional[str] = None, timeout_sec: Optional[float] = None):
     if r not in {"api", "worker"}:
         r = "api"
     if timeout_sec is None:
-        timeout_sec = 5.0 if r == "api" else 15.0
+        # Fail fast on API so user never waits 50s behind batch DB pressure.
+        timeout_sec = 2.5 if r == "api" else 12.0
 
     p, sem = _get_pool(r)
     conn = _borrow_conn(p, sem, timeout_sec=timeout_sec)
     try:
+        if r == "api":
+            try:
+                with conn.cursor() as cur:
+                    # Cap any single API query; prefer quick error over hung request.
+                    cur.execute("SET LOCAL statement_timeout = '4000ms'")
+            except Exception:
+                pass
         yield conn
     finally:
         _return_conn(p, sem, conn)
@@ -269,6 +278,20 @@ def extract_netscape_for_storage(cookie_content: str) -> str:
 def invalidate_plans_cache() -> None:
     _plans_cache["ts"] = 0.0
     _plans_cache["data"] = []
+    invalidate_user_live_cache()
+
+
+# Short in-memory cache for public catalog — survives heavy batch check load.
+_user_live_cache: Dict[str, Any] = {"ts": 0.0, "key": "", "data": None}
+_USER_LIVE_TTL = float(os.environ.get("USER_LIVE_CACHE_TTL") or 20.0)
+_user_live_lock = threading.Lock()
+
+
+def invalidate_user_live_cache() -> None:
+    with _user_live_lock:
+        _user_live_cache["ts"] = 0.0
+        _user_live_cache["key"] = ""
+        _user_live_cache["data"] = None
 
 
 def upsert_live_cookie(row: Dict[str, Any]) -> Tuple[bool, str]:
@@ -557,8 +580,35 @@ def list_user_live_accounts(
     plan: Optional[str] = None,
     offset: int = 0,
 ) -> Dict[str, Any]:
-    """Public catalog: only LIVE/HOLD (usable accounts), no cookie body."""
-    return _list_user_live(limit, plan, offset)
+    """Public catalog: LIVE only, no cookie body. Cached ~20s for snappy UX under batch load."""
+    limit = max(1, min(int(limit), 100))
+    offset = max(0, int(offset or 0))
+    plan_f = (plan or "").strip()
+    cache_key = f"{limit}:{offset}:{plan_f.lower()}"
+    now = time.time()
+    with _user_live_lock:
+        if (
+            _user_live_cache.get("data") is not None
+            and _user_live_cache.get("key") == cache_key
+            and (now - float(_user_live_cache.get("ts") or 0)) < _USER_LIVE_TTL
+        ):
+            cached = dict(_user_live_cache["data"])
+            cached["cached"] = True
+            return cached
+
+    data = _list_user_live(limit, plan_f, offset)
+    data["cached"] = False
+    with _user_live_lock:
+        _user_live_cache["ts"] = time.time()
+        _user_live_cache["key"] = cache_key
+        _user_live_cache["data"] = {
+            "rows": data.get("rows") or [],
+            "total": data.get("total") or 0,
+            "limit": data.get("limit"),
+            "offset": data.get("offset"),
+            "plans": data.get("plans") or [],
+        }
+    return data
 
 
 def _list_user_live(
@@ -576,7 +626,8 @@ def _list_user_live(
         where.append("plan ILIKE %s")
         params.append(f"%{plan_f}%")
     where_sql = " WHERE " + " AND ".join(where)
-    with db_conn() as conn:
+    # timeout_sec short — if worker saturates Supabase, fail quick not hang 50s
+    with db_conn(role="api", timeout_sec=2.5) as conn:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute(
                 f"SELECT COUNT(*) AS c FROM netflix_live_cookies{where_sql}",

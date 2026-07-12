@@ -92,16 +92,22 @@ export default function AdminPage() {
   const startPoll = useCallback(
     (batchId: string, tok: string) => {
       stopPoll();
+      // Poll lightly: status every 2.5s; full item table every ~7.5s (less DB fight with user APIs).
+      let tick = 0;
       pollRef.current = setInterval(() => {
         void (async () => {
+          tick += 1;
           const b = await api<{ batch?: Batch }>(`/api/admin/batches/${batchId}`, {
             token: tok,
           });
           if (b.ok && b.batch) {
             setActiveBatch(b.batch);
-            await loadItems(batchId, tok);
+            if (tick % 3 === 1) {
+              await loadItems(batchId, tok);
+            }
             if (isFinished(b.batch.status)) {
               stopPoll();
+              await loadItems(batchId, tok);
               setStatusMsg({
                 type: b.batch.status === "error" ? "error" : "ok",
                 text:
@@ -119,9 +125,8 @@ export default function AdminPage() {
             }
           }
         })();
-      }, 1200);
+      }, 2500);
     },
-    // refreshBatches defined below — use stable deps via ref pattern avoided; eslint may warn
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [loadItems, refreshHealth]
   );
@@ -333,7 +338,7 @@ export default function AdminPage() {
         {
           method: "POST",
           token,
-          json: { workers: 3, timeout: 10 },
+          json: { workers: 2, timeout: 10 },
         }
       );
       if (!data.ok) {

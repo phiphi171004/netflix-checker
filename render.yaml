@@ -21,16 +21,20 @@ services:
       - key: ADMIN_SECRET
         generateValue: true
       - key: CHECK_WORKERS
-        value: "3"
+        value: "2"
       - key: CHECK_WORKERS_MAX
-        value: "4"
+        value: "2"
+      - key: CHECK_YIELD_MS
+        value: "150"
       - key: CHECK_USE_PROCESS
         value: "1"
       - key: CHECK_TIMEOUT
         value: "10"
+      - key: USER_LIVE_CACHE_TTL
+        value: "20"
       - key: DB_POOL_API
-        value: "8"
+        value: "6"
       - key: DB_POOL_WORKER
-        value: "4"
+        value: "2"
       - key: CORS_ORIGINS
         sync: false

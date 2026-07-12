@@ -33,14 +33,16 @@ from .db import (
 )
 from .service import check_cookie_content, quick_status_from_result
 
-# Keep modest defaults: high concurrency was starving API + DB on free/small hosts.
-DEFAULT_WORKERS = max(1, min(6, int(os.environ.get("CHECK_WORKERS") or 3)))
+# Low defaults: Render free = ~1 shared CPU. 3+ Netflix TLS workers starve API for seconds.
+DEFAULT_WORKERS = max(1, min(4, int(os.environ.get("CHECK_WORKERS") or 2)))
 DEFAULT_TIMEOUT = max(5, int(os.environ.get("CHECK_TIMEOUT") or 10))
 # Hard ceiling even if admin UI/API asks for more.
-MAX_WORKERS = max(1, min(8, int(os.environ.get("CHECK_WORKERS_MAX") or 4)))
+MAX_WORKERS = max(1, min(4, int(os.environ.get("CHECK_WORKERS_MAX") or 2)))
 # How often to flush batch progress counters to Postgres (seconds / items).
-PROGRESS_FLUSH_SEC = float(os.environ.get("CHECK_PROGRESS_FLUSH_SEC") or 1.5)
-PROGRESS_FLUSH_EVERY = max(1, int(os.environ.get("CHECK_PROGRESS_FLUSH_EVERY") or 5))
+PROGRESS_FLUSH_SEC = float(os.environ.get("CHECK_PROGRESS_FLUSH_SEC") or 2.5)
+PROGRESS_FLUSH_EVERY = max(1, int(os.environ.get("CHECK_PROGRESS_FLUSH_EVERY") or 8))
+# Pause after each checked cookie so API process can get CPU/DB (ms).
+CHECK_YIELD_MS = max(0, min(2000, int(os.environ.get("CHECK_YIELD_MS") or 150)))
 # Run batch in a separate OS process so Flask stays responsive (1=on, 0=thread fallback).
 USE_PROCESS = str(os.environ.get("CHECK_USE_PROCESS") or "1").strip().lower() not in {
     "0",
@@ -1050,6 +1052,7 @@ def process_batch(
                         ),
                     )
 
+            yield_sec = CHECK_YIELD_MS / 1000.0
             with ThreadPoolExecutor(max_workers=workers) as pool:
                 while True:
                     if stop_now():
@@ -1104,7 +1107,11 @@ def process_batch(
                                         "message": str(exc),
                                     }
                                 )
-                        time.sleep(0.05)
+                            # Yield CPU between results so API process can run on 1-core hosts.
+                            if yield_sec > 0:
+                                time.sleep(yield_sec)
+                        # Extra pause between sub-chunks
+                        time.sleep(max(0.08, yield_sec))
 
             flusher.flush(
                 status="done",
@@ -1137,7 +1144,12 @@ def _process_batch_entry(
 ) -> None:
     """Entry for multiprocessing spawn (fresh interpreter)."""
     try:
-        # Child process: load env if parent used dotenv file.
+        # Prefer lower CPU priority so Flask/API process stays snappy on 1-CPU hosts.
+        try:
+            if hasattr(os, "nice"):
+                os.nice(10)
+        except Exception:
+            pass
         try:
             from dotenv import load_dotenv
 
