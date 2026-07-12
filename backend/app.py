@@ -66,8 +66,9 @@ CORS(
     allow_headers=["Content-Type", "X-Admin-Token"],
 )
 
-HOST = os.environ.get("CHECKER_HOST", "127.0.0.1")
-PORT = int(os.environ.get("CHECKER_PORT", "5050"))
+# Local: 127.0.0.1:5050 · Render: 0.0.0.0 + $PORT
+HOST = os.environ.get("CHECKER_HOST", "0.0.0.0")
+PORT = int(os.environ.get("PORT") or os.environ.get("CHECKER_PORT", "5050"))
 
 _admin_tokens: dict[str, float] = {}
 TOKEN_TTL_SEC = 60 * 60 * 12

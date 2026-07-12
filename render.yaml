@@ -1,0 +1,26 @@
+# Optional Blueprint — or configure manually in Render Dashboard.
+# https://render.com/docs/blueprint-spec
+services:
+  - type: web
+    name: netflix-checker-api
+    runtime: python
+    rootDir: backend
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: gunicorn app:app --bind 0.0.0.0:$PORT --workers 1 --threads 8 --timeout 300
+    healthCheckPath: /api/live-accounts
+    envVars:
+      - key: PYTHON_VERSION
+        value: "3.12.0"
+      - key: DATABASE_URL
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: ADMIN_SECRET
+        generateValue: true
+      - key: CHECK_WORKERS
+        value: "4"
+      - key: CHECK_TIMEOUT
+        value: "10"
+      - key: CORS_ORIGINS
+        sync: false
