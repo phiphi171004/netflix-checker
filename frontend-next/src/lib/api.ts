@@ -1,7 +1,6 @@
-const API_BASE = (process.env.NEXT_PUBLIC_API_BASE || "http://127.0.0.1:5050").replace(
-  /\/$/,
-  ""
-);
+const API_BASE = (
+  process.env.NEXT_PUBLIC_API_BASE || "https://netflix-checker-api.onrender.com"
+).replace(/\/$/, "");
 
 export function getApiBase() {
   return API_BASE;

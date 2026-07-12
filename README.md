@@ -43,15 +43,16 @@ python -m venv ..\venv
 ```bash
 cd frontend-next
 copy .env.example .env.local
-# NEXT_PUBLIC_API_BASE=http://127.0.0.1:5050
+# NEXT_PUBLIC_API_BASE=https://netflix-checker-api.onrender.com
 npm install
 npm run dev
 ```
 
 → User: `http://127.0.0.1:3000/`  
-→ Admin: `http://127.0.0.1:3000/admin`
+→ Admin: `http://127.0.0.1:3000/admin`  
+→ BE (production): `https://netflix-checker-api.onrender.com`
 
-Hoặc: `backend\start_backend.bat` + `frontend-next\start_frontend.bat`.
+Hoặc: `frontend-next\start_frontend.bat` (trỏ API Render).
 
 ## Flow
 
@@ -81,7 +82,7 @@ CHECKER_PORT=5050
 ### `frontend-next/.env.local`
 
 ```env
-NEXT_PUBLIC_API_BASE=http://127.0.0.1:5050
+NEXT_PUBLIC_API_BASE=https://netflix-checker-api.onrender.com
 ```
 
 ## Deploy backend lên Render
