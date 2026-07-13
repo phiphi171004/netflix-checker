@@ -53,7 +53,8 @@ button,
 .wrap {
   position: relative;
   z-index: 1;
-  max-width: 1000px;
+  /* Wider so live table uses horizontal space instead of empty side margins */
+  max-width: 1280px;
   margin: 0 auto;
   padding: 28px 18px 80px;
 }
@@ -162,6 +163,11 @@ textarea:focus, select:focus, input:focus {
   font-family: inherit;
 }
 .btn-sm.open { background: rgba(229,9,20,.15); border-color: rgba(229,9,20,.4); }
+.btn-sm.primary {
+  background: linear-gradient(180deg, var(--red), var(--red2));
+  border-color: transparent;
+  color: #fff;
+}
 
 .muted { color: var(--muted); font-size: 13px; }
 .hint { margin: 8px 0 0; color: var(--muted); font-size: 12.5px; }
@@ -225,9 +231,55 @@ textarea:focus, select:focus, input:focus {
 .live-card h3 { margin: 0 0 4px; font-size: 1rem; word-break: break-all; }
 .live-meta { display: flex; flex-wrap: wrap; gap: 8px; color: var(--muted); font-size: 13px; }
 .live-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+
+/* Compact table catalog (user live tab) */
+.live-table-card { margin-top: 14px; padding: 0; overflow: hidden; }
+.live-table-wrap {
+  margin: 0;
+  max-height: min(70vh, 720px);
+  border: none;
+  border-radius: 0;
+}
+.live-table { font-size: 13px; }
+.live-table th,
+.live-table td {
+  padding: 8px 10px;
+  vertical-align: middle;
+}
+.live-table .col-num {
+  width: 44px;
+  text-align: right;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.live-table .col-plan { white-space: nowrap; max-width: 140px; }
+.live-table .col-country { white-space: nowrap; max-width: 120px; }
+.live-table .col-actions { width: 1%; white-space: nowrap; }
+.live-table .fn {
+  max-width: none;
+  font-weight: 600;
+  word-break: break-all;
+}
+.live-actions-table {
+  flex-wrap: nowrap;
+  gap: 6px;
+  justify-content: flex-end;
+}
+.live-table .btn-sm.primary {
+  background: var(--accent, #e50914);
+  border-color: transparent;
+  color: #fff;
+}
+.live-table tr.row-open td {
+  background: rgba(96, 165, 250, 0.06);
+}
+.live-detail-row td {
+  padding: 0 12px 12px;
+  background: rgba(0, 0, 0, 0.2);
+}
 .live-detail {
-  margin-top: 12px;
-  padding-top: 12px;
+  margin-top: 0;
+  padding-top: 10px;
   border-top: 1px solid rgba(255,255,255,0.06);
 }
 .live-detail code.block, .live-detail pre {
@@ -530,6 +582,16 @@ tr.is-checking td { background: rgba(96, 165, 250, 0.06); }
   }
   .live-actions .btn {
     width: 100%;
+  }
+  .live-actions-table {
+    flex-direction: row;
+    flex-wrap: nowrap;
+  }
+  .live-actions-table .btn-sm {
+    width: auto;
+  }
+  .live-table-wrap {
+    max-height: min(60vh, 480px);
   }
   .live-meta {
     font-size: 12px;

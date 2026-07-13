@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { api, type LiveAccount } from "@/lib/api";
 import { countryLabel } from "@/lib/country";
 
@@ -527,48 +527,71 @@ export default function UserHome() {
             )}
           </section>
           {liveMsg && <div className={`status ${liveMsg.type}`}>{liveMsg.text}</div>}
-          <section className="live-list">
-            {liveRows.length === 0 && !liveMsg && (
-              <div className="muted" style={{ padding: 12 }}>
-                Chưa có TK live
-              </div>
-            )}
-            {liveRows.map((r, idx) => (
-              <article className="live-card" key={r.id}>
-                <div className="live-card-top">
-                  <div>
-                    <h3>
-                      {livePage * livePageSize + idx + 1}.{" "}
-                      {r.email || r.filename || `#${r.id}`}
-                    </h3>
-                    <div className="live-meta">
-                      <span className="pill ok">{r.status || "LIVE"}</span>
-                      <span>{r.plan || "—"}</span>
-                      <span>{countryLabel(r.country)}</span>
-                    </div>
-                  </div>
-                  <div className="live-actions">
-                    <button
-                      type="button"
-                      className="btn primary"
-                      disabled={busyId === r.id}
-                      onClick={() => void createLogin(r.id)}
-                    >
-                      Tạo link login
-                    </button>
-                    <button
-                      type="button"
-                      className="btn ghost"
-                      disabled={busyId === r.id}
-                      onClick={() => void viewCookie(r.id)}
-                    >
-                      Xem cookie
-                    </button>
-                  </div>
-                </div>
-                {detail[r.id] && <div className="live-detail">{detail[r.id]}</div>}
-              </article>
-            ))}
+          <section className="card live-table-card">
+            <div className="bulk-table-wrap live-table-wrap">
+              <table className="bulk-table live-table">
+                <thead>
+                  <tr>
+                    <th className="col-num">#</th>
+                    <th>Email</th>
+                    <th>Plan</th>
+                    <th>Country</th>
+                    <th>Status</th>
+                    <th className="col-actions">Thao tác</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {liveRows.length === 0 && !liveMsg ? (
+                    <tr className="empty-row">
+                      <td colSpan={6}>Chưa có TK live</td>
+                    </tr>
+                  ) : (
+                    liveRows.map((r, idx) => (
+                      <Fragment key={r.id}>
+                        <tr className={detail[r.id] ? "row-open" : undefined}>
+                          <td className="col-num">{livePage * livePageSize + idx + 1}</td>
+                          <td className="fn" title={r.email || r.filename || String(r.id)}>
+                            {r.email || r.filename || `#${r.id}`}
+                          </td>
+                          <td className="col-plan">{r.plan || "—"}</td>
+                          <td className="col-country">{countryLabel(r.country)}</td>
+                          <td>
+                            <span className="pill ok">{r.status || "LIVE"}</span>
+                          </td>
+                          <td className="col-actions">
+                            <div className="live-actions live-actions-table">
+                              <button
+                                type="button"
+                                className="btn-sm primary"
+                                disabled={busyId === r.id}
+                                onClick={() => void createLogin(r.id)}
+                              >
+                                Login
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-sm"
+                                disabled={busyId === r.id}
+                                onClick={() => void viewCookie(r.id)}
+                              >
+                                Cookie
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                        {detail[r.id] ? (
+                          <tr className="live-detail-row">
+                            <td colSpan={6}>
+                              <div className="live-detail">{detail[r.id]}</div>
+                            </td>
+                          </tr>
+                        ) : null}
+                      </Fragment>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
           </section>
           {liveTotal > livePageSize && liveRows.length > 0 && (
             <div
