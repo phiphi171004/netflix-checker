@@ -581,7 +581,7 @@ def list_user_live_accounts(
     offset: int = 0,
 ) -> Dict[str, Any]:
     """Public catalog: LIVE only, no cookie body. Cached ~20s for snappy UX under batch load."""
-    limit = max(1, min(int(limit), 100))
+    limit = max(1, min(int(limit), 200))
     offset = max(0, int(offset or 0))
     plan_f = (plan or "").strip()
     cache_key = f"{limit}:{offset}:{plan_f.lower()}"
@@ -617,7 +617,8 @@ def _list_user_live(
     offset: int = 0,
 ) -> Dict[str, Any]:
     init_db()
-    limit = max(1, min(int(limit), 100))
+    # User can pick page size on FE (20/50/100/200)
+    limit = max(1, min(int(limit), 200))
     offset = max(0, int(offset or 0))
     where = ["status = 'LIVE'"]
     params: List[Any] = []

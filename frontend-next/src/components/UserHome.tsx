@@ -25,7 +25,19 @@ function copyText(text: string) {
   if (navigator.clipboard) void navigator.clipboard.writeText(text || "");
 }
 
-const LIVE_PAGE_SIZE = 50;
+const LIVE_PAGE_SIZE_OPTIONS = [20, 50, 100, 200] as const;
+const LIVE_PAGE_SIZE_KEY = "user_live_page_size";
+
+function readStoredPageSize(): number {
+  if (typeof window === "undefined") return 50;
+  try {
+    const n = parseInt(localStorage.getItem(LIVE_PAGE_SIZE_KEY) || "50", 10);
+    if ((LIVE_PAGE_SIZE_OPTIONS as readonly number[]).includes(n)) return n;
+  } catch {
+    /* ignore */
+  }
+  return 50;
+}
 
 export default function UserHome() {
   const [tab, setTab] = useState<Tab>("live");
@@ -36,9 +48,14 @@ export default function UserHome() {
   const [livePlans, setLivePlans] = useState<{ plan: string; count?: number }[]>([]);
   const [planFilter, setPlanFilter] = useState("");
   const [livePage, setLivePage] = useState(0); // 0-based
+  const [livePageSize, setLivePageSize] = useState(50);
   const [liveMsg, setLiveMsg] = useState<{ type: string; text: string } | null>(null);
   const [detail, setDetail] = useState<Record<number, React.ReactNode>>({});
   const [busyId, setBusyId] = useState<number | null>(null);
+
+  useEffect(() => {
+    setLivePageSize(readStoredPageSize());
+  }, []);
 
   // single
   const [cookie, setCookie] = useState("");
@@ -60,16 +77,16 @@ export default function UserHome() {
   const [bulkPct, setBulkPct] = useState(0);
   const [bulkProgressText, setBulkProgressText] = useState("0 / 0");
 
-  const livePageCount = Math.max(1, Math.ceil(liveTotal / LIVE_PAGE_SIZE) || 1);
-  const liveFrom = liveTotal === 0 ? 0 : livePage * LIVE_PAGE_SIZE + 1;
-  const liveTo = Math.min(liveTotal, (livePage + 1) * LIVE_PAGE_SIZE);
+  const livePageCount = Math.max(1, Math.ceil(liveTotal / livePageSize) || 1);
+  const liveFrom = liveTotal === 0 ? 0 : livePage * livePageSize + 1;
+  const liveTo = Math.min(liveTotal, (livePage + 1) * livePageSize);
 
   const loadLive = useCallback(async () => {
     setLiveMsg({ type: "loading", text: "Đang tải..." });
     try {
       const q = new URLSearchParams({
-        limit: String(LIVE_PAGE_SIZE),
-        offset: String(livePage * LIVE_PAGE_SIZE),
+        limit: String(livePageSize),
+        offset: String(livePage * livePageSize),
       });
       if (planFilter) q.set("plan", planFilter);
       const data = await api<{
@@ -85,8 +102,7 @@ export default function UserHome() {
       setLiveRows(data.rows || []);
       setLiveTotal(data.total || 0);
       if (data.plans) setLivePlans(data.plans);
-      // If filter/total shrunk and page is out of range, snap back
-      const maxPage = Math.max(0, Math.ceil((data.total || 0) / LIVE_PAGE_SIZE) - 1);
+      const maxPage = Math.max(0, Math.ceil((data.total || 0) / livePageSize) - 1);
       if (livePage > maxPage) {
         setLivePage(maxPage);
       }
@@ -95,7 +111,7 @@ export default function UserHome() {
       setLiveMsg({ type: "error", text: "BE offline?" });
       setLiveRows([]);
     }
-  }, [planFilter, livePage]);
+  }, [planFilter, livePage, livePageSize]);
 
   useEffect(() => {
     if (tab === "live") void loadLive();
@@ -429,25 +445,49 @@ export default function UserHome() {
       {tab === "live" && (
         <>
           <section className="card">
-            <div className="row options" style={{ margin: 0, justifyContent: "space-between" }}>
-              <label className="field compact">
-                <span>Gói</span>
-                <select
-                  value={planFilter}
-                  onChange={(e) => {
-                    setPlanFilter(e.target.value);
-                    setLivePage(0);
-                  }}
-                >
-                  <option value="">Tất cả</option>
-                  {livePlans.map((p) => (
-                    <option key={p.plan} value={p.plan}>
-                      {p.plan}
-                      {p.count != null ? ` (${p.count})` : ""}
-                    </option>
-                  ))}
-                </select>
-              </label>
+            <div className="row options" style={{ margin: 0, justifyContent: "space-between", flexWrap: "wrap", gap: 10 }}>
+              <div className="row" style={{ margin: 0, gap: 12, flexWrap: "wrap" }}>
+                <label className="field compact">
+                  <span>Gói</span>
+                  <select
+                    value={planFilter}
+                    onChange={(e) => {
+                      setPlanFilter(e.target.value);
+                      setLivePage(0);
+                    }}
+                  >
+                    <option value="">Tất cả</option>
+                    {livePlans.map((p) => (
+                      <option key={p.plan} value={p.plan}>
+                        {p.plan}
+                        {p.count != null ? ` (${p.count})` : ""}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+                <label className="field compact">
+                  <span>Hiện / trang</span>
+                  <select
+                    value={livePageSize}
+                    onChange={(e) => {
+                      const n = parseInt(e.target.value, 10) || 50;
+                      setLivePageSize(n);
+                      setLivePage(0);
+                      try {
+                        localStorage.setItem(LIVE_PAGE_SIZE_KEY, String(n));
+                      } catch {
+                        /* ignore */
+                      }
+                    }}
+                  >
+                    {LIVE_PAGE_SIZE_OPTIONS.map((n) => (
+                      <option key={n} value={n}>
+                        {n} TK
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
               <div className="row" style={{ margin: 0, gap: 10, flexWrap: "wrap" }}>
                 <span className="muted">
                   {liveTotal > 0
@@ -459,7 +499,7 @@ export default function UserHome() {
                 </button>
               </div>
             </div>
-            {liveTotal > LIVE_PAGE_SIZE && (
+            {liveTotal > livePageSize && (
               <div
                 className="row actions"
                 style={{ marginTop: 12, marginBottom: 0, justifyContent: "space-between" }}
@@ -498,7 +538,7 @@ export default function UserHome() {
                 <div className="live-card-top">
                   <div>
                     <h3>
-                      {livePage * LIVE_PAGE_SIZE + idx + 1}.{" "}
+                      {livePage * livePageSize + idx + 1}.{" "}
                       {r.email || r.filename || `#${r.id}`}
                     </h3>
                     <div className="live-meta">
@@ -530,7 +570,7 @@ export default function UserHome() {
               </article>
             ))}
           </section>
-          {liveTotal > LIVE_PAGE_SIZE && liveRows.length > 0 && (
+          {liveTotal > livePageSize && liveRows.length > 0 && (
             <div
               className="row actions card"
               style={{ marginTop: 12, justifyContent: "space-between" }}
