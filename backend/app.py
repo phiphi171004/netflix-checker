@@ -47,6 +47,7 @@ from checker.db import (  # noqa: E402
     get_cookie_by_id,
     init_db,
     is_db_configured,
+    list_live_cookie_ids,
     list_live_cookies,
     list_user_live_accounts,
 )
@@ -644,6 +645,26 @@ def admin_list_live():
         )
     except Exception as exc:
         return jsonify({"ok": False, "error": str(exc), "rows": []}), 500
+
+
+@app.get("/api/admin/list/ids")
+@require_admin
+def admin_list_live_ids():
+    """
+    All matching LIVE ids (no pagination) — for select-all-in-DB / recheck-all.
+    Query: status, plan, q  (same filters as /list)
+    """
+    if not is_db_configured():
+        return jsonify({"ok": False, "error": "DB chưa cấu hình", "ids": []}), 400
+    try:
+        data = list_live_cookie_ids(
+            plan=request.args.get("plan") or "",
+            status=request.args.get("status") or "LIVE",
+            q=request.args.get("q") or "",
+        )
+        return jsonify({"ok": True, **data})
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc), "ids": []}), 500
 
 
 @app.delete("/api/admin/cookies/<int:cookie_id>")

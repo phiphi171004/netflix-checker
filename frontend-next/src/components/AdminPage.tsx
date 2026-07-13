@@ -441,15 +441,59 @@ export default function AdminPage() {
     });
   }
 
-  /** Re-check selected LIVE rows; auto-delete DEAD/FREE/HOLD from DB. */
-  async function recheckSelected() {
-    if (!token || liveSelected.size === 0) {
-      setLiveMsg({ type: "error", text: "Chọn ít nhất 1 TK LIVE" });
+  /** Fetch every matching LIVE id in DB (not just current page). */
+  async function fetchAllLiveIds(): Promise<number[]> {
+    if (!token) return [];
+    const q = new URLSearchParams({ status: "LIVE" });
+    if (livePlan) q.set("plan", livePlan);
+    if (liveQ.trim()) q.set("q", liveQ.trim());
+    const data = await api<{
+      ids?: number[];
+      total?: number;
+      truncated?: boolean;
+      error?: string;
+    }>(`/api/admin/list/ids?${q}`, { token });
+    if (!data.ok) {
+      throw new Error(data.error || "Không lấy được danh sách id");
+    }
+    if (data.truncated) {
+      setLiveMsg({
+        type: "error",
+        text: `DB có ${data.total} TK nhưng chỉ lấy ${data.ids?.length || 0} (giới hạn). Recheck phần đã lấy.`,
+      });
+    }
+    return data.ids || [];
+  }
+
+  async function selectAllInDb() {
+    if (!token) return;
+    setLiveBusy(true);
+    try {
+      setLiveMsg({ type: "loading", text: "Đang lấy ALL id LIVE trong DB..." });
+      const ids = await fetchAllLiveIds();
+      setLiveSelected(new Set(ids));
+      setLiveMsg({
+        type: "ok",
+        text: `Đã chọn ${ids.length} TK LIVE trong DB (filter hiện tại) — không chỉ trang này`,
+      });
+    } catch (e) {
+      setLiveMsg({ type: "error", text: (e as Error).message });
+    } finally {
+      setLiveBusy(false);
+    }
+  }
+
+  /**
+   * Re-check a fixed list of ids (snapshot).
+   * Does NOT reload mid-run — so deleted rows don't pull new unchecked ids into the job.
+   */
+  async function recheckIds(ids: number[], label: string) {
+    if (!token || ids.length === 0) {
+      setLiveMsg({ type: "error", text: "Không có TK để recheck" });
       return;
     }
     setLiveBusy(true);
     setLiveLastResults([]);
-    const ids = Array.from(liveSelected);
     let kept = 0;
     let deleted = 0;
     let skipped = 0;
@@ -467,7 +511,7 @@ export default function AdminPage() {
         const chunk = ids.slice(i, i + RECHECK_CHUNK);
         setLiveMsg({
           type: "loading",
-          text: `Recheck ${Math.min(i + chunk.length, ids.length)}/${ids.length}...`,
+          text: `${label} · ${Math.min(i + chunk.length, ids.length)}/${ids.length} · xóa ${deleted} · giữ ${kept}`,
         });
         const data = await api<{
           kept?: number;
@@ -484,7 +528,7 @@ export default function AdminPage() {
         if (!data.ok) {
           setLiveMsg({
             type: "error",
-            text: data.error || `Lô ${i / RECHECK_CHUNK + 1} fail`,
+            text: data.error || `Lô ${Math.floor(i / RECHECK_CHUNK) + 1} fail · đã xử lý ${i}/${ids.length}`,
           });
           break;
         }
@@ -497,14 +541,50 @@ export default function AdminPage() {
       setLiveLastResults(allResults);
       setLiveMsg({
         type: "ok",
-        text: `Xong · giữ LIVE ${kept} · đã xóa ${deleted} · bỏ qua (lỗi tạm) ${skipped} · thiếu ${missing}`,
+        text: `Xong ${ids.length} TK · giữ LIVE ${kept} · đã xóa ${deleted} · bỏ qua (lỗi tạm) ${skipped} · thiếu ${missing}`,
       });
       setLiveSelected(new Set());
+      // Reload list only once at the end
       await loadLiveCatalog(token, livePage);
       void refreshHealth(token);
     } catch (e) {
       setLiveMsg({ type: "error", text: (e as Error).message });
     } finally {
+      setLiveBusy(false);
+    }
+  }
+
+  async function recheckSelected() {
+    await recheckIds(Array.from(liveSelected), "Recheck đã chọn");
+  }
+
+  /** One-click: snapshot ALL LIVE ids in DB (current filter) then recheck that list. */
+  async function recheckAllInDb() {
+    if (!token) return;
+    setLiveBusy(true);
+    try {
+      setLiveMsg({ type: "loading", text: "Lấy ALL id LIVE trong DB..." });
+      const ids = await fetchAllLiveIds();
+      if (ids.length === 0) {
+        setLiveMsg({ type: "error", text: "DB không có TK LIVE (theo filter)" });
+        setLiveBusy(false);
+        return;
+      }
+      if (
+        !confirm(
+          `Recheck TOÀN BỘ ${ids.length} TK LIVE trong DB?\n` +
+            `DIE/FREE/HOLD sẽ bị xóa. Lỗi mạng tạm = giữ lại.\n` +
+            `Có thể mất vài phút.`
+        )
+      ) {
+        setLiveBusy(false);
+        return;
+      }
+      // recheckIds sets busy again — clear first then call
+      setLiveBusy(false);
+      await recheckIds(ids, "Recheck ALL DB");
+    } catch (e) {
+      setLiveMsg({ type: "error", text: (e as Error).message });
       setLiveBusy(false);
     }
   }
@@ -610,8 +690,10 @@ export default function AdminPage() {
           </button>
         </div>
         <p className="hint" style={{ marginTop: 0 }}>
-          Chọn 1 hoặc nhiều TK → <strong>Recheck</strong>. Còn LIVE thì giữ + cập nhật meta;
-          <strong> DIE / FREE / HOLD</strong> → tự xóa khỏi DB. Lỗi mạng tạm thời → bỏ qua (không xóa).
+          Bảng chỉ hiển thị 50/trang cho gọn — nhưng <strong>Recheck ALL DB</strong> /{" "}
+          <strong>Chọn ALL trong DB</strong> lấy <em>toàn bộ</em> id LIVE theo filter (không chỉ trang này).
+          Snapshot id trước khi chạy → xóa die không làm “đẩy” TK mới vào job.
+          DIE/FREE/HOLD → xóa DB; lỗi mạng tạm → giữ.
         </p>
         <div className="row options" style={{ margin: 0, flexWrap: "wrap", gap: 10 }}>
           <label className="field compact">
@@ -665,12 +747,26 @@ export default function AdminPage() {
           <button
             type="button"
             className="btn primary"
+            disabled={liveBusy || liveTotal === 0}
+            onClick={() => void recheckAllInDb()}
+          >
+            {liveBusy ? "Đang recheck..." : `Recheck ALL DB (${liveTotal})`}
+          </button>
+          <button
+            type="button"
+            className="btn soft"
             disabled={liveBusy || liveSelected.size === 0}
             onClick={() => void recheckSelected()}
           >
-            {liveBusy
-              ? "Đang recheck..."
-              : `Recheck đã chọn (${liveSelected.size})`}
+            Recheck đã chọn ({liveSelected.size})
+          </button>
+          <button
+            type="button"
+            className="btn soft"
+            disabled={liveBusy || liveTotal === 0}
+            onClick={() => void selectAllInDb()}
+          >
+            Chọn ALL trong DB
           </button>
           <button
             type="button"
@@ -679,8 +775,8 @@ export default function AdminPage() {
             onClick={toggleLivePageAll}
           >
             {liveRows.length > 0 && liveRows.every((r) => liveSelected.has(r.id))
-              ? "Bỏ chọn trang"
-              : "Chọn cả trang"}
+              ? "Bỏ chọn trang này"
+              : "Chọn trang này (50)"}
           </button>
           <button
             type="button"
@@ -692,7 +788,7 @@ export default function AdminPage() {
           </button>
           <span className="muted">
             {liveTotal > 0
-              ? `${livePage * LIVE_ADMIN_PAGE + 1}–${Math.min(liveTotal, (livePage + 1) * LIVE_ADMIN_PAGE)} / ${liveTotal} LIVE`
+              ? `Trang ${livePage * LIVE_ADMIN_PAGE + 1}–${Math.min(liveTotal, (livePage + 1) * LIVE_ADMIN_PAGE)} · tổng DB ${liveTotal} LIVE · đã chọn ${liveSelected.size}`
               : "0 LIVE"}
           </span>
         </div>

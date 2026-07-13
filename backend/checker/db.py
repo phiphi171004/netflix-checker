@@ -481,6 +481,64 @@ def list_live_cookies(
     }
 
 
+def list_live_cookie_ids(
+    plan: Optional[str] = None,
+    status: Optional[str] = None,
+    q: Optional[str] = None,
+    max_ids: int = 5000,
+) -> Dict[str, Any]:
+    """
+    All matching ids (no cookie body) — for admin "select all in DB" / recheck all.
+    """
+    init_db()
+    where = []
+    params: List[Any] = []
+
+    plan_f = (plan or "").strip()
+    if plan_f and plan_f.lower() not in {"all", "*"}:
+        where.append("plan ILIKE %s")
+        params.append(f"%{plan_f}%")
+
+    status_f = (status or "").strip().upper()
+    if status_f and status_f not in {"ALL", "*"}:
+        where.append("status = %s")
+        params.append(status_f)
+
+    q_f = (q or "").strip()
+    if q_f:
+        where.append("(email ILIKE %s OR filename ILIKE %s OR country ILIKE %s)")
+        like = f"%{q_f}%"
+        params.extend([like, like, like])
+
+    where_sql = (" WHERE " + " AND ".join(where)) if where else ""
+    cap = max(1, min(int(max_ids or 5000), 10000))
+
+    with db_conn(role="api", timeout_sec=15.0) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                f"SELECT COUNT(*) FROM netflix_live_cookies{where_sql}",
+                params,
+            )
+            total = int(cur.fetchone()[0])
+            cur.execute(
+                f"""
+                SELECT id FROM netflix_live_cookies
+                {where_sql}
+                ORDER BY id ASC
+                LIMIT %s
+                """,
+                params + [cap],
+            )
+            ids = [int(r[0]) for r in (cur.fetchall() or [])]
+
+    return {
+        "ids": ids,
+        "total": total,
+        "returned": len(ids),
+        "truncated": total > len(ids),
+    }
+
+
 def _list_plan_options_on_cursor(cur) -> List[Dict[str, Any]]:
     now = time.time()
     if _plans_cache["data"] and (now - float(_plans_cache["ts"])) < _PLANS_TTL:
