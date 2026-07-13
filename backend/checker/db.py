@@ -422,7 +422,7 @@ def list_live_cookies(
 ) -> Dict[str, Any]:
     """Fast list — no cookie_content, pooled connection, optional plans cache."""
     init_db()
-    limit = max(1, min(int(limit), 100))
+    limit = max(1, min(int(limit), 200))
     offset = max(0, int(offset or 0))
 
     where = []
@@ -533,6 +533,48 @@ def delete_cookies_by_ids(ids: List[int]) -> Dict[str, Any]:
                 deleted_ids = [int(r[0]) for r in (cur.fetchall() or [])]
     invalidate_plans_cache()
     return {"deleted": len(deleted_ids), "ids": deleted_ids}
+
+
+def update_live_cookie_meta(
+    cookie_id: int,
+    *,
+    email: Optional[str] = None,
+    plan: Optional[str] = None,
+    country: Optional[str] = None,
+    status: str = "LIVE",
+    status_label: Optional[str] = None,
+) -> bool:
+    """Refresh metadata after a successful re-check (still LIVE)."""
+    init_db()
+    with db_conn() as conn:
+        with conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    """
+                    UPDATE netflix_live_cookies
+                    SET email = COALESCE(%s, email),
+                        plan = COALESCE(%s, plan),
+                        country = COALESCE(%s, country),
+                        status = %s,
+                        status_label = COALESCE(%s, status_label),
+                        checked_at = NOW(),
+                        updated_at = NOW()
+                    WHERE id = %s
+                    RETURNING id
+                    """,
+                    (
+                        email,
+                        plan,
+                        country,
+                        status or "LIVE",
+                        status_label,
+                        int(cookie_id),
+                    ),
+                )
+                ok = bool(cur.fetchone())
+    if ok:
+        invalidate_plans_cache()
+    return ok
 
 
 def delete_cookies_by_plan(plan: str) -> Dict[str, Any]:

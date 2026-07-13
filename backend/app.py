@@ -55,6 +55,7 @@ from checker.service import (  # noqa: E402
     check_cookie_content,
     make_login_links_from_content,
     quick_status_from_result,
+    recheck_live_cookie_ids,
 )
 
 app = Flask(__name__)
@@ -667,6 +668,47 @@ def admin_delete_bulk():
             return jsonify({"ok": True, **result})
         result = delete_cookies_by_ids(data.get("ids") or [])
         return jsonify({"ok": True, **result})
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 500
+
+
+@app.post("/api/admin/cookies/recheck")
+@require_admin
+def admin_recheck_live():
+    """
+    Daily hygiene: re-check LIVE cookies by id.
+    DEAD/FREE/HOLD → auto-delete from DB.
+    Network ERROR → skip (keep) unless delete_on_error=true.
+    Body: { ids: number[], timeout?: 10, delete_on_error?: false }
+    Max 50 ids / request (FE should chunk).
+    """
+    if not is_db_configured():
+        return jsonify({"ok": False, "error": "DATABASE_URL chưa cấu hình"}), 400
+    data = request.get_json(silent=True) or {}
+    raw_ids = data.get("ids") or []
+    if not raw_ids:
+        return jsonify({"ok": False, "error": "Thiếu ids"}), 400
+    try:
+        timeout = max(5, min(int(data.get("timeout") or 10), 25))
+    except Exception:
+        timeout = 10
+    delete_on_error = bool(data.get("delete_on_error"))
+    try:
+        result = recheck_live_cookie_ids(
+            raw_ids, timeout=timeout, delete_on_error=delete_on_error
+        )
+        return jsonify(
+            {
+                "ok": True,
+                **result,
+                "message": (
+                    f"Recheck xong · giữ {result.get('kept', 0)} · "
+                    f"xóa {result.get('deleted', 0)} · "
+                    f"bỏ qua {result.get('skipped', 0)} · "
+                    f"thiếu {result.get('missing', 0)}"
+                ),
+            }
+        )
     except Exception as exc:
         return jsonify({"ok": False, "error": str(exc)}), 500
 

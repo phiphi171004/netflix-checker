@@ -2,11 +2,14 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { api, type Batch, type BatchItem } from "@/lib/api";
+import { api, type Batch, type BatchItem, type LiveAccount } from "@/lib/api";
 import { countryLabel } from "@/lib/country";
 
 /** Files per upload API call — keep modest for Render body/timeout. */
 const UPLOAD_CHUNK = 100;
+/** Recheck ids per API call (BE cap 50). */
+const RECHECK_CHUNK = 15;
+const LIVE_ADMIN_PAGE = 50;
 
 function isFinished(st?: string) {
   return ["done", "stopped", "error"].includes(String(st || "").toLowerCase());
@@ -40,6 +43,20 @@ export default function AdminPage() {
   const [checking, setChecking] = useState(false);
   const [uploadPct, setUploadPct] = useState(0);
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  // LIVE catalog recheck (daily hygiene)
+  const [liveRows, setLiveRows] = useState<LiveAccount[]>([]);
+  const [liveTotal, setLiveTotal] = useState(0);
+  const [livePage, setLivePage] = useState(0);
+  const [livePlan, setLivePlan] = useState("");
+  const [livePlans, setLivePlans] = useState<{ plan: string; count?: number }[]>([]);
+  const [liveQ, setLiveQ] = useState("");
+  const [liveSelected, setLiveSelected] = useState<Set<number>>(new Set());
+  const [liveBusy, setLiveBusy] = useState(false);
+  const [liveMsg, setLiveMsg] = useState<{ type: string; text: string } | null>(null);
+  const [liveLastResults, setLiveLastResults] = useState<
+    { id: number; action?: string; status?: string; email?: string; message?: string }[]
+  >([]);
 
   useEffect(() => {
     const t = localStorage.getItem("admin_token") || "";
@@ -77,6 +94,37 @@ export default function AdminPage() {
       setDbBadge("BE offline?");
     }
   }, []);
+
+  const loadLiveCatalog = useCallback(
+    async (tok: string, page = livePage, plan = livePlan, search = liveQ) => {
+      try {
+        const q = new URLSearchParams({
+          limit: String(LIVE_ADMIN_PAGE),
+          offset: String(page * LIVE_ADMIN_PAGE),
+          status: "LIVE",
+          plans: "1",
+        });
+        if (plan) q.set("plan", plan);
+        if (search.trim()) q.set("q", search.trim());
+        const data = await api<{
+          rows?: LiveAccount[];
+          total?: number;
+          plans?: { plan: string; count?: number }[];
+        }>(`/api/admin/list?${q}`, { token: tok });
+        if (!data.ok) {
+          setLiveMsg({ type: "error", text: data.error || "Load LIVE fail" });
+          return;
+        }
+        setLiveRows(data.rows || []);
+        setLiveTotal(data.total || 0);
+        if (data.plans) setLivePlans(data.plans);
+        setLiveSelected(new Set());
+      } catch {
+        setLiveMsg({ type: "error", text: "BE offline? (load LIVE)" });
+      }
+    },
+    [livePage, livePlan, liveQ]
+  );
 
   const loadItems = useCallback(async (batchId: string, tok: string) => {
     const data = await api<{ batch?: Batch; rows?: BatchItem[] }>(
@@ -160,6 +208,11 @@ export default function AdminPage() {
     void refreshBatches(token);
     return () => stopPoll();
   }, [loggedIn, token, refreshHealth, refreshBatches]);
+
+  useEffect(() => {
+    if (!loggedIn || !token) return;
+    void loadLiveCatalog(token, livePage);
+  }, [loggedIn, token, livePage, livePlan, loadLiveCatalog]);
 
   async function login() {
     if (!password) {
@@ -368,6 +421,121 @@ export default function AdminPage() {
     setStatusMsg({ type: "loading", text: "Đã gửi stop — xong item hiện tại sẽ dừng" });
   }
 
+  function toggleLiveId(id: number) {
+    setLiveSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  function toggleLivePageAll() {
+    const ids = liveRows.map((r) => r.id);
+    const allOn = ids.length > 0 && ids.every((id) => liveSelected.has(id));
+    setLiveSelected((prev) => {
+      const next = new Set(prev);
+      if (allOn) ids.forEach((id) => next.delete(id));
+      else ids.forEach((id) => next.add(id));
+      return next;
+    });
+  }
+
+  /** Re-check selected LIVE rows; auto-delete DEAD/FREE/HOLD from DB. */
+  async function recheckSelected() {
+    if (!token || liveSelected.size === 0) {
+      setLiveMsg({ type: "error", text: "Chọn ít nhất 1 TK LIVE" });
+      return;
+    }
+    setLiveBusy(true);
+    setLiveLastResults([]);
+    const ids = Array.from(liveSelected);
+    let kept = 0;
+    let deleted = 0;
+    let skipped = 0;
+    let missing = 0;
+    const allResults: {
+      id: number;
+      action?: string;
+      status?: string;
+      email?: string;
+      message?: string;
+    }[] = [];
+
+    try {
+      for (let i = 0; i < ids.length; i += RECHECK_CHUNK) {
+        const chunk = ids.slice(i, i + RECHECK_CHUNK);
+        setLiveMsg({
+          type: "loading",
+          text: `Recheck ${Math.min(i + chunk.length, ids.length)}/${ids.length}...`,
+        });
+        const data = await api<{
+          kept?: number;
+          deleted?: number;
+          skipped?: number;
+          missing?: number;
+          results?: typeof allResults;
+          message?: string;
+        }>("/api/admin/cookies/recheck", {
+          method: "POST",
+          token,
+          json: { ids: chunk, timeout: 10, delete_on_error: false },
+        });
+        if (!data.ok) {
+          setLiveMsg({
+            type: "error",
+            text: data.error || `Lô ${i / RECHECK_CHUNK + 1} fail`,
+          });
+          break;
+        }
+        kept += data.kept || 0;
+        deleted += data.deleted || 0;
+        skipped += data.skipped || 0;
+        missing += data.missing || 0;
+        if (data.results) allResults.push(...data.results);
+      }
+      setLiveLastResults(allResults);
+      setLiveMsg({
+        type: "ok",
+        text: `Xong · giữ LIVE ${kept} · đã xóa ${deleted} · bỏ qua (lỗi tạm) ${skipped} · thiếu ${missing}`,
+      });
+      setLiveSelected(new Set());
+      await loadLiveCatalog(token, livePage);
+      void refreshHealth(token);
+    } catch (e) {
+      setLiveMsg({ type: "error", text: (e as Error).message });
+    } finally {
+      setLiveBusy(false);
+    }
+  }
+
+  async function deleteSelectedManual() {
+    if (!token || liveSelected.size === 0) return;
+    if (!confirm(`Xóa ${liveSelected.size} TK khỏi DB?`)) return;
+    setLiveBusy(true);
+    try {
+      const data = await api("/api/admin/cookies/delete", {
+        method: "POST",
+        token,
+        json: { ids: Array.from(liveSelected) },
+      });
+      if (!data.ok) {
+        setLiveMsg({ type: "error", text: data.error || "Xóa fail" });
+        return;
+      }
+      setLiveMsg({ type: "ok", text: `Đã xóa ${liveSelected.size} TK` });
+      setLiveSelected(new Set());
+      await loadLiveCatalog(token, livePage);
+      void refreshHealth(token);
+    } catch (e) {
+      setLiveMsg({ type: "error", text: (e as Error).message });
+    } finally {
+      setLiveBusy(false);
+    }
+  }
+
+  const livePageCount = Math.max(1, Math.ceil(liveTotal / LIVE_ADMIN_PAGE) || 1);
+
   const pct = activeBatch
     ? activeBatch.percent ??
       (activeBatch.total
@@ -429,6 +597,218 @@ export default function AdminPage() {
       </header>
 
       <section className="card">
+        <div className="db-card-head">
+          <strong>0 · TK LIVE trong DB (re-check hàng ngày)</strong>
+          <button
+            type="button"
+            className="btn ghost"
+            style={{ padding: "6px 12px", fontSize: 12 }}
+            disabled={liveBusy || !token}
+            onClick={() => token && void loadLiveCatalog(token, livePage)}
+          >
+            ↻
+          </button>
+        </div>
+        <p className="hint" style={{ marginTop: 0 }}>
+          Chọn 1 hoặc nhiều TK → <strong>Recheck</strong>. Còn LIVE thì giữ + cập nhật meta;
+          <strong> DIE / FREE / HOLD</strong> → tự xóa khỏi DB. Lỗi mạng tạm thời → bỏ qua (không xóa).
+        </p>
+        <div className="row options" style={{ margin: 0, flexWrap: "wrap", gap: 10 }}>
+          <label className="field compact">
+            <span>Gói</span>
+            <select
+              value={livePlan}
+              disabled={liveBusy}
+              onChange={(e) => {
+                setLivePlan(e.target.value);
+                setLivePage(0);
+              }}
+            >
+              <option value="">Tất cả</option>
+              {livePlans.map((p) => (
+                <option key={p.plan} value={p.plan}>
+                  {p.plan}
+                  {p.count != null ? ` (${p.count})` : ""}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="field compact grow">
+            <span>Tìm</span>
+            <input
+              type="text"
+              value={liveQ}
+              disabled={liveBusy}
+              placeholder="email / file / country"
+              onChange={(e) => setLiveQ(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && token) {
+                  setLivePage(0);
+                  void loadLiveCatalog(token, 0);
+                }
+              }}
+            />
+          </label>
+          <button
+            type="button"
+            className="btn soft"
+            disabled={liveBusy || !token}
+            onClick={() => {
+              setLivePage(0);
+              if (token) void loadLiveCatalog(token, 0);
+            }}
+          >
+            Lọc
+          </button>
+        </div>
+        <div className="actions" style={{ marginTop: 10 }}>
+          <button
+            type="button"
+            className="btn primary"
+            disabled={liveBusy || liveSelected.size === 0}
+            onClick={() => void recheckSelected()}
+          >
+            {liveBusy
+              ? "Đang recheck..."
+              : `Recheck đã chọn (${liveSelected.size})`}
+          </button>
+          <button
+            type="button"
+            className="btn soft"
+            disabled={liveBusy || liveRows.length === 0}
+            onClick={toggleLivePageAll}
+          >
+            {liveRows.length > 0 && liveRows.every((r) => liveSelected.has(r.id))
+              ? "Bỏ chọn trang"
+              : "Chọn cả trang"}
+          </button>
+          <button
+            type="button"
+            className="btn soft"
+            disabled={liveBusy || liveSelected.size === 0}
+            onClick={() => void deleteSelectedManual()}
+          >
+            Xóa tay đã chọn
+          </button>
+          <span className="muted">
+            {liveTotal > 0
+              ? `${livePage * LIVE_ADMIN_PAGE + 1}–${Math.min(liveTotal, (livePage + 1) * LIVE_ADMIN_PAGE)} / ${liveTotal} LIVE`
+              : "0 LIVE"}
+          </span>
+        </div>
+        {liveMsg && <div className={`status ${liveMsg.type}`}>{liveMsg.text}</div>}
+        <div className="bulk-table-wrap live-table-wrap" style={{ marginTop: 12 }}>
+          <table className="bulk-table live-table">
+            <thead>
+              <tr>
+                <th className="col-num">
+                  <input
+                    type="checkbox"
+                    checked={
+                      liveRows.length > 0 && liveRows.every((r) => liveSelected.has(r.id))
+                    }
+                    onChange={toggleLivePageAll}
+                    disabled={liveBusy || liveRows.length === 0}
+                    aria-label="Chọn tất cả trang"
+                  />
+                </th>
+                <th className="col-num">#</th>
+                <th>Email</th>
+                <th>Plan</th>
+                <th>Country</th>
+                <th>Status</th>
+                <th>Recheck</th>
+              </tr>
+            </thead>
+            <tbody>
+              {liveRows.length === 0 ? (
+                <tr className="empty-row">
+                  <td colSpan={7}>Chưa có TK LIVE (hoặc lọc trống)</td>
+                </tr>
+              ) : (
+                liveRows.map((r, idx) => {
+                  const last = liveLastResults.find((x) => x.id === r.id);
+                  return (
+                    <tr key={r.id}>
+                      <td className="col-num">
+                        <input
+                          type="checkbox"
+                          checked={liveSelected.has(r.id)}
+                          onChange={() => toggleLiveId(r.id)}
+                          disabled={liveBusy}
+                        />
+                      </td>
+                      <td className="col-num">{livePage * LIVE_ADMIN_PAGE + idx + 1}</td>
+                      <td className="fn" title={r.email || r.filename}>
+                        {r.email || r.filename || `#${r.id}`}
+                      </td>
+                      <td>{r.plan || "—"}</td>
+                      <td>{countryLabel(r.country)}</td>
+                      <td>
+                        <span className="pill ok">{r.status || "LIVE"}</span>
+                      </td>
+                      <td className="msg">
+                        {last ? (
+                          <span
+                            className={
+                              last.action === "deleted"
+                                ? "pill bad"
+                                : last.action === "kept"
+                                  ? "pill ok"
+                                  : "pill info"
+                            }
+                          >
+                            {last.action} · {last.status}
+                          </span>
+                        ) : (
+                          "—"
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })
+              )}
+            </tbody>
+          </table>
+        </div>
+        {liveTotal > LIVE_ADMIN_PAGE && (
+          <div
+            className="row actions"
+            style={{ marginTop: 10, justifyContent: "space-between" }}
+          >
+            <button
+              type="button"
+              className="btn soft"
+              disabled={liveBusy || livePage <= 0}
+              onClick={() => setLivePage((p) => Math.max(0, p - 1))}
+            >
+              ← Trước
+            </button>
+            <span className="muted">
+              Trang {livePage + 1} / {livePageCount}
+            </span>
+            <button
+              type="button"
+              className="btn soft"
+              disabled={liveBusy || livePage + 1 >= livePageCount}
+              onClick={() => setLivePage((p) => p + 1)}
+            >
+              Sau →
+            </button>
+          </div>
+        )}
+        {liveLastResults.some((r) => r.action === "deleted") && (
+          <p className="hint">
+            Đã xóa:{" "}
+            {liveLastResults
+              .filter((r) => r.action === "deleted")
+              .map((r) => r.email || `#${r.id}`)
+              .join(", ")}
+          </p>
+        )}
+      </section>
+
+      <section className="card" style={{ marginTop: 14 }}>
         <div className="db-card-head">
           <strong>1 · Upload cookie lên DB</strong>
         </div>

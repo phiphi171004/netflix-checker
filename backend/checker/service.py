@@ -17,6 +17,8 @@ from .plans import (
 )
 from .utils import decode_netflix_value
 
+# Imported lazily in recheck to avoid circular imports with db
+
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -402,6 +404,173 @@ def check_cookie_content(
         "count": len(results),
         "results": results,
     }
+
+
+def recheck_live_cookie_ids(
+    ids: List[int],
+    timeout: int = 10,
+    delete_on_error: bool = False,
+) -> Dict[str, Any]:
+    """
+    Re-verify LIVE rows in DB (daily admin hygiene).
+    - Still LIVE → update meta, keep
+    - DEAD / FREE / HOLD / invalid → delete from DB
+    - Network ERROR → skip by default (avoid false delete); set delete_on_error=True to purge
+    """
+    from .db import delete_cookies_by_ids, get_cookie_by_id, update_live_cookie_meta
+
+    clean: List[int] = []
+    for raw in ids or []:
+        try:
+            clean.append(int(raw))
+        except Exception:
+            continue
+    clean = list(dict.fromkeys(clean))[:50]  # hard cap per request
+
+    results: List[Dict[str, Any]] = []
+    summary: Dict[str, Any] = {
+        "ok": True,
+        "total": len(clean),
+        "kept": 0,
+        "deleted": 0,
+        "skipped": 0,
+        "missing": 0,
+        "results": results,
+    }
+
+    timeout = max(5, min(int(timeout or 10), 25))
+
+    for cid in clean:
+        row = get_cookie_by_id(cid)
+        if not row:
+            summary["missing"] += 1
+            results.append(
+                {
+                    "id": cid,
+                    "action": "missing",
+                    "status": "MISSING",
+                    "message": "Không tìm thấy trong DB",
+                }
+            )
+            continue
+
+        content = (row.get("cookie_content") or "").strip()
+        email0 = row.get("email")
+        filename = row.get("filename") or f"#{cid}"
+        if not content:
+            delete_cookies_by_ids([cid])
+            summary["deleted"] += 1
+            results.append(
+                {
+                    "id": cid,
+                    "email": email0,
+                    "filename": filename,
+                    "action": "deleted",
+                    "status": "DEAD",
+                    "message": "Cookie rỗng — đã xóa",
+                }
+            )
+            continue
+
+        try:
+            check = check_cookie_content(
+                content,
+                make_nftoken=False,
+                timeout=timeout,
+                fallback=False,
+            )
+            status_row = quick_status_from_result(check, filename=filename)
+        except Exception as exc:
+            status_row = {
+                "status": "ERROR",
+                "status_label": "ERROR",
+                "message": str(exc),
+                "email": email0,
+                "plan": row.get("plan"),
+                "country": row.get("country"),
+                "savable": False,
+            }
+
+        st = (status_row.get("status") or "ERROR").upper()
+        msg = status_row.get("message") or status_row.get("status_label") or st
+        savable = is_savable_to_db(st, status_row)
+
+        if st == "LIVE" and savable:
+            try:
+                update_live_cookie_meta(
+                    cid,
+                    email=status_row.get("email") or email0,
+                    plan=status_row.get("plan") or row.get("plan"),
+                    country=status_row.get("country") or row.get("country"),
+                    status="LIVE",
+                    status_label=status_row.get("status_label") or "LIVE · recheck",
+                )
+            except Exception:
+                pass
+            summary["kept"] += 1
+            results.append(
+                {
+                    "id": cid,
+                    "email": status_row.get("email") or email0,
+                    "filename": filename,
+                    "action": "kept",
+                    "status": "LIVE",
+                    "plan": status_row.get("plan"),
+                    "country": status_row.get("country"),
+                    "message": msg,
+                }
+            )
+            continue
+
+        # Temporary network/proxy issues — do not delete unless forced
+        is_soft_error = st == "ERROR" or any(
+            k in str(msg).lower()
+            for k in ("timeout", "network", "proxy", "429", "502", "503", "504")
+        )
+        if is_soft_error and not delete_on_error:
+            summary["skipped"] += 1
+            results.append(
+                {
+                    "id": cid,
+                    "email": email0,
+                    "filename": filename,
+                    "action": "skipped",
+                    "status": st,
+                    "message": f"Lỗi tạm — giữ DB · {msg}",
+                }
+            )
+            continue
+
+        # DEAD / FREE / HOLD / hard fail → remove from catalog
+        try:
+            delete_cookies_by_ids([cid])
+        except Exception as exc:
+            summary["skipped"] += 1
+            results.append(
+                {
+                    "id": cid,
+                    "email": email0,
+                    "filename": filename,
+                    "action": "error",
+                    "status": st,
+                    "message": f"Xóa fail: {exc}",
+                }
+            )
+            continue
+
+        summary["deleted"] += 1
+        results.append(
+            {
+                "id": cid,
+                "email": email0,
+                "filename": filename,
+                "action": "deleted",
+                "status": st,
+                "message": msg,
+            }
+        )
+
+    return summary
 
 
 def make_login_links_from_content(
