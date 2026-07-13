@@ -25,6 +25,8 @@ function copyText(text: string) {
   if (navigator.clipboard) void navigator.clipboard.writeText(text || "");
 }
 
+const LIVE_PAGE_SIZE = 50;
+
 export default function UserHome() {
   const [tab, setTab] = useState<Tab>("live");
 
@@ -33,6 +35,7 @@ export default function UserHome() {
   const [liveTotal, setLiveTotal] = useState(0);
   const [livePlans, setLivePlans] = useState<{ plan: string; count?: number }[]>([]);
   const [planFilter, setPlanFilter] = useState("");
+  const [livePage, setLivePage] = useState(0); // 0-based
   const [liveMsg, setLiveMsg] = useState<{ type: string; text: string } | null>(null);
   const [detail, setDetail] = useState<Record<number, React.ReactNode>>({});
   const [busyId, setBusyId] = useState<number | null>(null);
@@ -57,10 +60,17 @@ export default function UserHome() {
   const [bulkPct, setBulkPct] = useState(0);
   const [bulkProgressText, setBulkProgressText] = useState("0 / 0");
 
+  const livePageCount = Math.max(1, Math.ceil(liveTotal / LIVE_PAGE_SIZE) || 1);
+  const liveFrom = liveTotal === 0 ? 0 : livePage * LIVE_PAGE_SIZE + 1;
+  const liveTo = Math.min(liveTotal, (livePage + 1) * LIVE_PAGE_SIZE);
+
   const loadLive = useCallback(async () => {
     setLiveMsg({ type: "loading", text: "Đang tải..." });
     try {
-      const q = new URLSearchParams({ limit: "50" });
+      const q = new URLSearchParams({
+        limit: String(LIVE_PAGE_SIZE),
+        offset: String(livePage * LIVE_PAGE_SIZE),
+      });
       if (planFilter) q.set("plan", planFilter);
       const data = await api<{
         rows?: LiveAccount[];
@@ -75,12 +85,17 @@ export default function UserHome() {
       setLiveRows(data.rows || []);
       setLiveTotal(data.total || 0);
       if (data.plans) setLivePlans(data.plans);
+      // If filter/total shrunk and page is out of range, snap back
+      const maxPage = Math.max(0, Math.ceil((data.total || 0) / LIVE_PAGE_SIZE) - 1);
+      if (livePage > maxPage) {
+        setLivePage(maxPage);
+      }
       setLiveMsg(null);
     } catch {
       setLiveMsg({ type: "error", text: "BE offline?" });
       setLiveRows([]);
     }
-  }, [planFilter]);
+  }, [planFilter, livePage]);
 
   useEffect(() => {
     if (tab === "live") void loadLive();
@@ -417,7 +432,13 @@ export default function UserHome() {
             <div className="row options" style={{ margin: 0, justifyContent: "space-between" }}>
               <label className="field compact">
                 <span>Gói</span>
-                <select value={planFilter} onChange={(e) => setPlanFilter(e.target.value)}>
+                <select
+                  value={planFilter}
+                  onChange={(e) => {
+                    setPlanFilter(e.target.value);
+                    setLivePage(0);
+                  }}
+                >
                   <option value="">Tất cả</option>
                   {livePlans.map((p) => (
                     <option key={p.plan} value={p.plan}>
@@ -427,13 +448,43 @@ export default function UserHome() {
                   ))}
                 </select>
               </label>
-              <div className="row" style={{ margin: 0, gap: 10 }}>
-                <span className="muted">{liveTotal} TK</span>
+              <div className="row" style={{ margin: 0, gap: 10, flexWrap: "wrap" }}>
+                <span className="muted">
+                  {liveTotal > 0
+                    ? `${liveFrom}–${liveTo} / ${liveTotal} TK`
+                    : `0 TK`}
+                </span>
                 <button type="button" className="btn ghost" onClick={() => void loadLive()}>
                   Tải lại
                 </button>
               </div>
             </div>
+            {liveTotal > LIVE_PAGE_SIZE && (
+              <div
+                className="row actions"
+                style={{ marginTop: 12, marginBottom: 0, justifyContent: "space-between" }}
+              >
+                <button
+                  type="button"
+                  className="btn soft"
+                  disabled={livePage <= 0}
+                  onClick={() => setLivePage((p) => Math.max(0, p - 1))}
+                >
+                  ← Trước
+                </button>
+                <span className="muted">
+                  Trang {livePage + 1} / {livePageCount}
+                </span>
+                <button
+                  type="button"
+                  className="btn soft"
+                  disabled={livePage + 1 >= livePageCount}
+                  onClick={() => setLivePage((p) => p + 1)}
+                >
+                  Sau →
+                </button>
+              </div>
+            )}
           </section>
           {liveMsg && <div className={`status ${liveMsg.type}`}>{liveMsg.text}</div>}
           <section className="live-list">
@@ -447,7 +498,8 @@ export default function UserHome() {
                 <div className="live-card-top">
                   <div>
                     <h3>
-                      {idx + 1}. {r.email || r.filename || `#${r.id}`}
+                      {livePage * LIVE_PAGE_SIZE + idx + 1}.{" "}
+                      {r.email || r.filename || `#${r.id}`}
                     </h3>
                     <div className="live-meta">
                       <span className="pill ok">{r.status || "LIVE"}</span>
@@ -478,6 +530,38 @@ export default function UserHome() {
               </article>
             ))}
           </section>
+          {liveTotal > LIVE_PAGE_SIZE && liveRows.length > 0 && (
+            <div
+              className="row actions card"
+              style={{ marginTop: 12, justifyContent: "space-between" }}
+            >
+              <button
+                type="button"
+                className="btn soft"
+                disabled={livePage <= 0}
+                onClick={() => {
+                  setLivePage((p) => Math.max(0, p - 1));
+                  window.scrollTo({ top: 0, behavior: "smooth" });
+                }}
+              >
+                ← Trước
+              </button>
+              <span className="muted">
+                Trang {livePage + 1} / {livePageCount} · {liveFrom}–{liveTo} / {liveTotal}
+              </span>
+              <button
+                type="button"
+                className="btn soft"
+                disabled={livePage + 1 >= livePageCount}
+                onClick={() => {
+                  setLivePage((p) => p + 1);
+                  window.scrollTo({ top: 0, behavior: "smooth" });
+                }}
+              >
+                Sau →
+              </button>
+            </div>
+          )}
         </>
       )}
 
