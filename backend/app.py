@@ -63,13 +63,25 @@ app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = 32 * 1024 * 1024
 app.secret_key = os.environ.get("ADMIN_SECRET") or secrets.token_hex(32)
 
-# Allow separate frontend origin
+# CORS: browser preflight (OPTIONS) must return 2xx + ACAO.
+# Note: credentials + origin "*" is invalid in browsers — only enable credentials for explicit origins.
+_cors_origins = [
+    o.strip()
+    for o in (os.environ.get("CORS_ORIGINS") or "*").split(",")
+    if o.strip()
+]
+if not _cors_origins:
+    _cors_origins = ["*"]
+_cors_creds = not (len(_cors_origins) == 1 and _cors_origins[0] == "*")
+
 CORS(
     app,
-    resources={r"/api/*": {"origins": os.environ.get("CORS_ORIGINS", "*").split(",")}},
-    supports_credentials=True,
+    resources={r"/api/*": {"origins": _cors_origins}},
+    supports_credentials=_cors_creds,
     expose_headers=["Content-Type"],
-    allow_headers=["Content-Type", "X-Admin-Token"],
+    allow_headers=["Content-Type", "X-Admin-Token", "Authorization"],
+    methods=["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    max_age=86400,
 )
 
 # Local: 127.0.0.1:5050 · Render: 0.0.0.0 + $PORT
@@ -113,11 +125,45 @@ def _get_admin_token() -> str | None:
 def require_admin(fn):
     @wraps(fn)
     def wrapper(*args, **kwargs):
+        # Preflight must not hit 401 — that breaks CORS for Vercel → Render calls.
+        if request.method == "OPTIONS":
+            return ("", 204)
         if not _valid_token(_get_admin_token()):
             return jsonify({"ok": False, "error": "Unauthorized"}), 401
         return fn(*args, **kwargs)
 
     return wrapper
+
+
+@app.after_request
+def _cors_after(resp):
+    """Ensure API error responses still carry CORS headers for browser clients."""
+    origin = request.headers.get("Origin")
+    if not origin or not request.path.startswith("/api/"):
+        return resp
+    allowed = _cors_origins
+    if "*" in allowed:
+        # With credentials browsers reject *; echo only when not using cookies mode
+        if not _cors_creds:
+            resp.headers.setdefault("Access-Control-Allow-Origin", "*")
+        else:
+            resp.headers.setdefault("Access-Control-Allow-Origin", origin)
+            resp.headers.setdefault("Access-Control-Allow-Credentials", "true")
+            resp.headers.setdefault("Vary", "Origin")
+    elif origin in allowed:
+        resp.headers.setdefault("Access-Control-Allow-Origin", origin)
+        if _cors_creds:
+            resp.headers.setdefault("Access-Control-Allow-Credentials", "true")
+        resp.headers.setdefault("Vary", "Origin")
+    resp.headers.setdefault(
+        "Access-Control-Allow-Headers",
+        "Content-Type, X-Admin-Token, Authorization",
+    )
+    resp.headers.setdefault(
+        "Access-Control-Allow-Methods",
+        "GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS",
+    )
+    return resp
 
 
 @app.get("/")
