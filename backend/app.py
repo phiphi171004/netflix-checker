@@ -39,6 +39,13 @@ from checker.batches import (  # noqa: E402
     request_stop,
     start_batch_check,
 )
+from checker.recheck_jobs import (  # noqa: E402
+    get_active_job as get_active_recheck_job,
+    get_job as get_recheck_job,
+    mark_stale_recheck_jobs,
+    request_stop as request_recheck_stop,
+    start_recheck_job,
+)
 from checker.cookies import extract_cookie_bundles  # noqa: E402
 from checker.db import (  # noqa: E402
     db_health,
@@ -792,11 +799,8 @@ def admin_delete_bulk():
 @require_admin
 def admin_recheck_live():
     """
-    Daily hygiene: re-check LIVE cookies by id.
-    DEAD/FREE/HOLD → auto-delete from DB.
-    Network ERROR → skip (keep) unless delete_on_error=true.
+    Sync recheck small batches (≤50). Prefer recheck-job for ALL DB.
     Body: { ids: number[], timeout?: 10, delete_on_error?: false }
-    Max 50 ids / request (FE should chunk).
     """
     if not is_db_configured():
         return jsonify({"ok": False, "error": "DATABASE_URL chưa cấu hình"}), 400
@@ -829,6 +833,98 @@ def admin_recheck_live():
         return jsonify({"ok": False, "error": str(exc)}), 500
 
 
+@app.post("/api/admin/cookies/recheck-job")
+@require_admin
+def admin_start_recheck_job():
+    """
+    Start background recheck on BE (survives closing the browser).
+    Body: {
+      all?: true,           # all LIVE (optional plan/q filters)
+      ids?: number[],       # or explicit ids
+      plan?: string,
+      q?: string,
+      timeout?: 10,
+      delete_on_error?: false
+    }
+    """
+    if not is_db_configured():
+        return jsonify({"ok": False, "error": "DATABASE_URL chưa cấu hình"}), 400
+    data = request.get_json(silent=True) or {}
+    all_live = bool(data.get("all"))
+    raw_ids = data.get("ids") or []
+    plan = str(data.get("plan") or "")
+    q = str(data.get("q") or "")
+    try:
+        timeout = max(5, min(int(data.get("timeout") or 10), 25))
+    except Exception:
+        timeout = 10
+    delete_on_error = bool(data.get("delete_on_error"))
+    if not all_live and not raw_ids:
+        # default: all live with filters
+        all_live = True
+    try:
+        result = start_recheck_job(
+            ids=raw_ids if not all_live else None,
+            plan=plan,
+            q=q,
+            timeout=timeout,
+            delete_on_error=delete_on_error,
+            all_live=all_live,
+        )
+        job = result.get("job") or {}
+        return jsonify(
+            {
+                "ok": True,
+                "job": job,
+                "runner": result.get("runner"),
+                "total": result.get("total"),
+                "message": (
+                    f"Đã start recheck nền · {result.get('total')} TK · "
+                    f"tắt web vẫn chạy (runner={result.get('runner')})"
+                ),
+            }
+        )
+    except Exception as exc:
+        msg = str(exc)
+        code = 400
+        return jsonify({"ok": False, "error": msg}), code
+
+
+@app.get("/api/admin/cookies/recheck-job")
+@require_admin
+def admin_active_recheck_job():
+    """Active or none."""
+    try:
+        job = get_active_recheck_job()
+        return jsonify({"ok": True, "job": job})
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc), "job": None}), 500
+
+
+@app.get("/api/admin/cookies/recheck-job/<job_id>")
+@require_admin
+def admin_get_recheck_job(job_id: str):
+    try:
+        job = get_recheck_job(job_id)
+        if not job:
+            return jsonify({"ok": False, "error": "Không tìm thấy job"}), 404
+        return jsonify({"ok": True, "job": job})
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 500
+
+
+@app.post("/api/admin/cookies/recheck-job/<job_id>/stop")
+@require_admin
+def admin_stop_recheck_job(job_id: str):
+    request_recheck_stop(job_id)
+    return jsonify(
+        {
+            "ok": True,
+            "message": "Đã gửi stop — xong chunk hiện tại sẽ dừng",
+        }
+    )
+
+
 @app.post("/api/admin/init-db")
 @require_admin
 def admin_init_db():
@@ -855,6 +951,12 @@ if __name__ == "__main__":
                 print(f"  Cleared {n} stale batch job(s)")
         except Exception as exc:
             print(f"  Stale cleanup: {exc}")
+        try:
+            n2 = mark_stale_recheck_jobs()
+            if n2:
+                print(f"  Cleared {n2} stale recheck job(s)")
+        except Exception as exc:
+            print(f"  Recheck stale cleanup: {exc}")
     print("  Frontend: open ../frontend (separate)")
     print("=" * 56)
     print("")

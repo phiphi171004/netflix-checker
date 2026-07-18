@@ -410,6 +410,7 @@ def recheck_live_cookie_ids(
     ids: List[int],
     timeout: int = 10,
     delete_on_error: bool = False,
+    max_ids: int = 50,
 ) -> Dict[str, Any]:
     """
     Re-verify LIVE rows in DB (daily admin hygiene).
@@ -425,7 +426,8 @@ def recheck_live_cookie_ids(
             clean.append(int(raw))
         except Exception:
             continue
-    clean = list(dict.fromkeys(clean))[:50]  # hard cap per request
+    cap = max(1, min(int(max_ids or 50), 200))
+    clean = list(dict.fromkeys(clean))[:cap]
 
     results: List[Dict[str, Any]] = []
     summary: Dict[str, Any] = {

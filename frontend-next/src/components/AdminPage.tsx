@@ -7,8 +7,6 @@ import { countryLabel } from "@/lib/country";
 
 /** Files per upload API call — keep modest for Render body/timeout. */
 const UPLOAD_CHUNK = 100;
-/** Recheck ids per API call (BE cap 50). */
-const RECHECK_CHUNK = 15;
 const LIVE_ADMIN_PAGE = 50;
 
 function isFinished(st?: string) {
@@ -57,6 +55,20 @@ export default function AdminPage() {
   const [liveLastResults, setLiveLastResults] = useState<
     { id: number; action?: string; status?: string; email?: string; message?: string }[]
   >([]);
+  const [recheckJob, setRecheckJob] = useState<{
+    id?: string;
+    status?: string;
+    total?: number;
+    done?: number;
+    kept?: number;
+    deleted?: number;
+    skipped?: number;
+    missing?: number;
+    percent?: number;
+    message?: string;
+    current_label?: string;
+  } | null>(null);
+  const recheckPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
   useEffect(() => {
     const t = localStorage.getItem("admin_token") || "";
@@ -213,6 +225,35 @@ export default function AdminPage() {
     if (!loggedIn || !token) return;
     void loadLiveCatalog(token, livePage);
   }, [loggedIn, token, livePage, livePlan, loadLiveCatalog]);
+
+  // Resume progress if a recheck job is already running on BE
+  useEffect(() => {
+    if (!loggedIn || !token) return;
+    void (async () => {
+      try {
+        const data = await api<{ job?: { id?: string; status?: string } }>(
+          "/api/admin/cookies/recheck-job",
+          { token }
+        );
+        if (data.ok && data.job?.id) {
+          const st = String(data.job.status || "").toLowerCase();
+          if (st === "running" || st === "queued") {
+            setRecheckJob(data.job as typeof recheckJob);
+            setLiveBusy(true);
+            setLiveMsg({
+              type: "loading",
+              text: "Đang có job recheck chạy trên BE — theo dõi tiến độ...",
+            });
+            pollRecheckJob(data.job.id, token);
+          }
+        }
+      } catch {
+        /* ignore */
+      }
+    })();
+    return () => stopRecheckPoll();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [loggedIn, token]);
 
   async function login() {
     if (!password) {
@@ -483,110 +524,155 @@ export default function AdminPage() {
     }
   }
 
-  /**
-   * Re-check a fixed list of ids (snapshot).
-   * Does NOT reload mid-run — so deleted rows don't pull new unchecked ids into the job.
-   */
-  async function recheckIds(ids: number[], label: string) {
-    if (!token || ids.length === 0) {
-      setLiveMsg({ type: "error", text: "Không có TK để recheck" });
-      return;
+  function stopRecheckPoll() {
+    if (recheckPollRef.current) {
+      clearInterval(recheckPollRef.current);
+      recheckPollRef.current = null;
     }
+  }
+
+  const pollRecheckJob = useCallback(
+    (jobId: string, tok: string) => {
+      stopRecheckPoll();
+      recheckPollRef.current = setInterval(() => {
+        void (async () => {
+          const data = await api<{
+            job?: {
+              id?: string;
+              status?: string;
+              total?: number;
+              done?: number;
+              kept?: number;
+              deleted?: number;
+              skipped?: number;
+              missing?: number;
+              percent?: number;
+              message?: string;
+              current_label?: string;
+            };
+          }>(`/api/admin/cookies/recheck-job/${jobId}`, { token: tok });
+          if (!data.ok || !data.job) return;
+          setRecheckJob(data.job);
+          const st = String(data.job.status || "").toLowerCase();
+          setLiveMsg({
+            type: ["done", "stopped"].includes(st)
+              ? "ok"
+              : st === "error"
+                ? "error"
+                : "loading",
+            text:
+              data.job.message ||
+              `${data.job.done || 0}/${data.job.total || 0} · xóa ${data.job.deleted || 0}`,
+          });
+          if (["done", "stopped", "error"].includes(st)) {
+            stopRecheckPoll();
+            setLiveBusy(false);
+            setLiveSelected(new Set());
+            void loadLiveCatalog(tok, livePage);
+            void refreshHealth(tok);
+          }
+        })();
+      }, 2000);
+    },
+    [livePage, loadLiveCatalog, refreshHealth]
+  );
+
+  /**
+   * Start BE background recheck job — survives closing the browser tab.
+   */
+  async function startRecheckJob(opts: {
+    all?: boolean;
+    ids?: number[];
+    label: string;
+  }) {
+    if (!token) return;
     setLiveBusy(true);
     setLiveLastResults([]);
-    let kept = 0;
-    let deleted = 0;
-    let skipped = 0;
-    let missing = 0;
-    const allResults: {
-      id: number;
-      action?: string;
-      status?: string;
-      email?: string;
-      message?: string;
-    }[] = [];
-
     try {
-      for (let i = 0; i < ids.length; i += RECHECK_CHUNK) {
-        const chunk = ids.slice(i, i + RECHECK_CHUNK);
-        setLiveMsg({
-          type: "loading",
-          text: `${label} · ${Math.min(i + chunk.length, ids.length)}/${ids.length} · xóa ${deleted} · giữ ${kept}`,
-        });
-        const data = await api<{
+      const data = await api<{
+        job?: {
+          id?: string;
+          status?: string;
+          total?: number;
+          done?: number;
           kept?: number;
           deleted?: number;
           skipped?: number;
           missing?: number;
-          results?: typeof allResults;
+          percent?: number;
           message?: string;
-        }>("/api/admin/cookies/recheck", {
-          method: "POST",
-          token,
-          json: { ids: chunk, timeout: 10, delete_on_error: false },
-        });
-        if (!data.ok) {
-          setLiveMsg({
-            type: "error",
-            text: data.error || `Lô ${Math.floor(i / RECHECK_CHUNK) + 1} fail · đã xử lý ${i}/${ids.length}`,
-          });
-          break;
-        }
-        kept += data.kept || 0;
-        deleted += data.deleted || 0;
-        skipped += data.skipped || 0;
-        missing += data.missing || 0;
-        if (data.results) allResults.push(...data.results);
-      }
-      setLiveLastResults(allResults);
-      setLiveMsg({
-        type: "ok",
-        text: `Xong ${ids.length} TK · giữ LIVE ${kept} · đã xóa ${deleted} · bỏ qua (lỗi tạm) ${skipped} · thiếu ${missing}`,
+        };
+        message?: string;
+        total?: number;
+      }>("/api/admin/cookies/recheck-job", {
+        method: "POST",
+        token,
+        json: {
+          all: Boolean(opts.all),
+          ids: opts.ids || [],
+          plan: livePlan || "",
+          q: liveQ.trim() || "",
+          timeout: 10,
+          delete_on_error: false,
+        },
       });
-      setLiveSelected(new Set());
-      // Reload list only once at the end
-      await loadLiveCatalog(token, livePage);
-      void refreshHealth(token);
+      if (!data.ok || !data.job?.id) {
+        setLiveMsg({ type: "error", text: data.error || "Start recheck job fail" });
+        setLiveBusy(false);
+        return;
+      }
+      setRecheckJob(data.job);
+      setLiveMsg({
+        type: "loading",
+        text:
+          data.message ||
+          `${opts.label} · job nền ${data.total ?? data.job.total} TK — tắt web vẫn chạy`,
+      });
+      pollRecheckJob(data.job.id, token);
     } catch (e) {
       setLiveMsg({ type: "error", text: (e as Error).message });
-    } finally {
       setLiveBusy(false);
     }
   }
 
   async function recheckSelected() {
-    await recheckIds(Array.from(liveSelected), "Recheck đã chọn");
+    const ids = Array.from(liveSelected);
+    if (ids.length === 0) {
+      setLiveMsg({ type: "error", text: "Chọn ít nhất 1 TK LIVE" });
+      return;
+    }
+    if (
+      !confirm(
+        `Recheck ${ids.length} TK đã chọn trên BE (nền)?\nTắt web vẫn chạy. DIE/FREE/HOLD → xóa.`
+      )
+    ) {
+      return;
+    }
+    await startRecheckJob({ all: false, ids, label: "Recheck đã chọn" });
   }
 
-  /** One-click: snapshot ALL LIVE ids in DB (current filter) then recheck that list. */
+  /** One-click: ALL LIVE in DB — BE job, not browser loop. */
   async function recheckAllInDb() {
     if (!token) return;
-    setLiveBusy(true);
-    try {
-      setLiveMsg({ type: "loading", text: "Lấy ALL id LIVE trong DB..." });
-      const ids = await fetchAllLiveIds();
-      if (ids.length === 0) {
-        setLiveMsg({ type: "error", text: "DB không có TK LIVE (theo filter)" });
-        setLiveBusy(false);
-        return;
-      }
-      if (
-        !confirm(
-          `Recheck TOÀN BỘ ${ids.length} TK LIVE trong DB?\n` +
-            `DIE/FREE/HOLD sẽ bị xóa. Lỗi mạng tạm = giữ lại.\n` +
-            `Có thể mất vài phút.`
-        )
-      ) {
-        setLiveBusy(false);
-        return;
-      }
-      // recheckIds sets busy again — clear first then call
-      setLiveBusy(false);
-      await recheckIds(ids, "Recheck ALL DB");
-    } catch (e) {
-      setLiveMsg({ type: "error", text: (e as Error).message });
-      setLiveBusy(false);
+    if (
+      !confirm(
+        `Recheck TOÀN BỘ ~${liveTotal} TK LIVE trên server?\n` +
+          `Job chạy nền — TẮT WEB VẪN CHẠY.\n` +
+          `DIE/FREE/HOLD sẽ bị xóa. Lỗi mạng tạm = giữ.`
+      )
+    ) {
+      return;
     }
+    await startRecheckJob({ all: true, label: "Recheck ALL DB" });
+  }
+
+  async function stopRecheckJob() {
+    if (!token || !recheckJob?.id) return;
+    await api(`/api/admin/cookies/recheck-job/${recheckJob.id}/stop`, {
+      method: "POST",
+      token,
+    });
+    setLiveMsg({ type: "loading", text: "Đã gửi stop recheck — xong chunk hiện tại sẽ dừng" });
   }
 
   async function deleteSelectedManual() {
@@ -690,10 +776,9 @@ export default function AdminPage() {
           </button>
         </div>
         <p className="hint" style={{ marginTop: 0 }}>
-          Bảng chỉ hiển thị 50/trang cho gọn — nhưng <strong>Recheck ALL DB</strong> /{" "}
-          <strong>Chọn ALL trong DB</strong> lấy <em>toàn bộ</em> id LIVE theo filter (không chỉ trang này).
-          Snapshot id trước khi chạy → xóa die không làm “đẩy” TK mới vào job.
-          DIE/FREE/HOLD → xóa DB; lỗi mạng tạm → giữ.
+          <strong>Recheck ALL DB</strong> chạy <em>job nền trên BE</em> — tắt / đóng web{" "}
+          <strong>vẫn tiếp tục</strong> (giống phiếu check cookie). Mở lại admin để xem tiến độ.
+          DIE/FREE/HOLD → xóa DB; lỗi mạng tạm → giữ. Bảng 50/trang chỉ để xem.
         </p>
         <div className="row options" style={{ margin: 0, flexWrap: "wrap", gap: 10 }}>
           <label className="field compact">
@@ -786,12 +871,51 @@ export default function AdminPage() {
           >
             Xóa tay đã chọn
           </button>
+          <button
+            type="button"
+            className="btn soft"
+            disabled={!recheckJob?.id || !["running", "queued"].includes(String(recheckJob.status || "").toLowerCase())}
+            onClick={() => void stopRecheckJob()}
+          >
+            Dừng recheck BE
+          </button>
           <span className="muted">
             {liveTotal > 0
               ? `Trang ${livePage * LIVE_ADMIN_PAGE + 1}–${Math.min(liveTotal, (livePage + 1) * LIVE_ADMIN_PAGE)} · tổng DB ${liveTotal} LIVE · đã chọn ${liveSelected.size}`
               : "0 LIVE"}
           </span>
         </div>
+        {recheckJob && ["running", "queued"].includes(String(recheckJob.status || "").toLowerCase()) && (
+          <div className="inline-progress show" style={{ marginTop: 10 }}>
+            <div className="track">
+              <div
+                className="fill"
+                style={{
+                  width: `${
+                    recheckJob.percent ??
+                    (recheckJob.total
+                      ? Math.round((100 * (recheckJob.done || 0)) / recheckJob.total)
+                      : 0)
+                  }%`,
+                }}
+              />
+            </div>
+            <div className="meta">
+              <span>
+                BE job · {recheckJob.done || 0}/{recheckJob.total || 0}
+                {recheckJob.current_label ? ` · ${recheckJob.current_label}` : ""}
+                {" · "}xóa {recheckJob.deleted || 0} · giữ {recheckJob.kept || 0}
+              </span>
+              <span>
+                {recheckJob.percent ??
+                  (recheckJob.total
+                    ? Math.round((100 * (recheckJob.done || 0)) / recheckJob.total)
+                    : 0)}
+                %
+              </span>
+            </div>
+          </div>
+        )}
         {liveMsg && <div className={`status ${liveMsg.type}`}>{liveMsg.text}</div>}
         <div className="bulk-table-wrap live-table-wrap" style={{ marginTop: 12 }}>
           <table className="bulk-table live-table">
