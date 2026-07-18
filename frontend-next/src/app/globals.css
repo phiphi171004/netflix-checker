@@ -168,6 +168,14 @@ textarea:focus, select:focus, input:focus {
   border-color: transparent;
   color: #fff;
 }
+.btn-sm.danger {
+  background: rgba(239, 68, 68, 0.12);
+  border-color: rgba(239, 68, 68, 0.45);
+  color: #fca5a5;
+}
+.btn-sm.danger:hover {
+  background: rgba(239, 68, 68, 0.22);
+}
 
 .muted { color: var(--muted); font-size: 13px; }
 .hint { margin: 8px 0 0; color: var(--muted); font-size: 12.5px; }

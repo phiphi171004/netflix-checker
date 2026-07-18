@@ -280,12 +280,23 @@ def api_live_account_cookie(account_id: int):
 
 @app.post("/api/live-accounts/<int:account_id>/login-link")
 def api_live_account_login_link(account_id: int):
+    """
+    Create NFToken login links from a LIVE row.
+    Body: { nftoken_mode?, attempts?, consume? }
+    consume (default true): delete cookie from DB after success — used once.
+    """
     if not is_db_configured():
         return jsonify({"ok": False, "error": "DB chưa cấu hình"}), 400
     data = request.get_json(silent=True) or {}
     mode = str(data.get("nftoken_mode") or "both").lower()
     if mode not in {"pc", "mobile", "both"}:
         mode = "both"
+    # Default consume=True: once user takes a login link, remove from catalog
+    consume = data.get("consume")
+    if consume is None:
+        consume = True
+    else:
+        consume = bool(consume)
     try:
         attempts = max(1, int(data.get("attempts") or 3))
     except Exception:
@@ -294,6 +305,8 @@ def api_live_account_login_link(account_id: int):
         row = get_cookie_by_id(account_id)
         if not row:
             return jsonify({"ok": False, "error": "Không tìm thấy"}), 404
+        if str(row.get("status") or "").upper() != "LIVE":
+            return jsonify({"ok": False, "error": "Không phải LIVE"}), 400
         content = row.get("cookie_content") or ""
         bundles = extract_cookie_bundles(content)
         if not bundles:
@@ -306,6 +319,13 @@ def api_live_account_login_link(account_id: int):
             {"label": label, "url": url}
             for label, url in build_nftoken_links(token_data["token"], mode)
         ]
+        removed = False
+        if consume:
+            try:
+                del_result = delete_cookies_by_ids([account_id])
+                removed = int(del_result.get("deleted") or 0) > 0
+            except Exception:
+                removed = False
         return jsonify(
             {
                 "ok": True,
@@ -315,6 +335,35 @@ def api_live_account_login_link(account_id: int):
                 "token": token_data.get("token"),
                 "expires_at_utc": token_data.get("expires_at_utc"),
                 "links": links,
+                "consumed": removed,
+                "message": (
+                    "Đã tạo link và xóa cookie khỏi catalog"
+                    if removed
+                    else "Đã tạo link"
+                ),
+            }
+        )
+    except Exception as exc:
+        return jsonify({"ok": False, "error": str(exc)}), 500
+
+
+@app.delete("/api/live-accounts/<int:account_id>")
+def api_live_account_delete(account_id: int):
+    """Public: remove a LIVE cookie from catalog (user took it / discard)."""
+    if not is_db_configured():
+        return jsonify({"ok": False, "error": "DB chưa cấu hình"}), 400
+    try:
+        row = get_cookie_by_id(account_id)
+        if not row:
+            return jsonify({"ok": False, "error": "Không tìm thấy"}), 404
+        result = delete_cookies_by_ids([account_id])
+        return jsonify(
+            {
+                "ok": True,
+                "deleted": result.get("deleted") or 0,
+                "id": account_id,
+                "email": row.get("email"),
+                "message": "Đã xóa cookie khỏi DB",
             }
         )
     except Exception as exc:

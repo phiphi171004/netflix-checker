@@ -159,6 +159,16 @@ export default function UserHome() {
     }
   }
 
+  function removeLiveRowLocal(id: number) {
+    setLiveRows((rows) => rows.filter((r) => r.id !== id));
+    setLiveTotal((t) => Math.max(0, t - 1));
+    setDetail((d) => {
+      const next = { ...d };
+      delete next[id];
+      return next;
+    });
+  }
+
   async function createLogin(id: number) {
     setBusyId(id);
     setLiveMsg({ type: "loading", text: `Tạo link #${id}...` });
@@ -167,9 +177,12 @@ export default function UserHome() {
         links?: { label: string; url: string }[];
         email?: string;
         expires_at_utc?: string;
+        consumed?: boolean;
+        message?: string;
       }>(`/api/live-accounts/${id}/login-link`, {
         method: "POST",
-        json: { nftoken_mode: mode },
+        // consume=true: xóa cookie khỏi DB sau khi tạo link (đã dùng)
+        json: { nftoken_mode: mode, consume: true },
       });
       if (!data.ok) {
         setLiveMsg({ type: "error", text: data.error || "Fail" });
@@ -179,11 +192,22 @@ export default function UserHome() {
         }));
         return;
       }
-      setLiveMsg({ type: "ok", text: `Đã tạo link · ${data.email || id}` });
+      const consumed = Boolean(data.consumed);
+      setLiveMsg({
+        type: "ok",
+        text: consumed
+          ? `Đã tạo link · ${data.email || id} · đã xóa cookie khỏi catalog`
+          : `Đã tạo link · ${data.email || id}`,
+      });
       setDetail((d) => ({
         ...d,
         [id]: (
           <>
+            {consumed && (
+              <div className="status ok" style={{ marginBottom: 8 }}>
+                Cookie đã bị xóa khỏi DB (đã lấy link). Copy/mở link bên dưới ngay.
+              </div>
+            )}
             {(data.links || []).map((l) => (
               <div className="link-row" key={l.url}>
                 <strong style={{ minWidth: 100 }}>{l.label}</strong>
@@ -199,13 +223,51 @@ export default function UserHome() {
             <button
               type="button"
               className="btn soft"
-              onClick={() => setDetail((x) => ({ ...x, [id]: null }))}
+              onClick={() => {
+                if (consumed) removeLiveRowLocal(id);
+                else setDetail((x) => ({ ...x, [id]: null }));
+              }}
             >
-              Đóng
+              {consumed ? "Đóng & ẩn dòng" : "Đóng"}
             </button>
           </>
         ),
       }));
+      // Keep row briefly so user can copy links; hide on close or auto-remove after short delay
+      if (consumed) {
+        window.setTimeout(() => removeLiveRowLocal(id), 120_000);
+      }
+    } catch (e) {
+      setLiveMsg({ type: "error", text: (e as Error).message });
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function deleteLiveAccount(id: number, label?: string) {
+    if (
+      !confirm(
+        `Xóa cookie${label ? ` «${label}»` : ""} khỏi catalog?\nKhông thể hoàn tác.`
+      )
+    ) {
+      return;
+    }
+    setBusyId(id);
+    setLiveMsg({ type: "loading", text: `Đang xóa #${id}...` });
+    try {
+      const data = await api<{ email?: string; message?: string }>(
+        `/api/live-accounts/${id}`,
+        { method: "DELETE" }
+      );
+      if (!data.ok) {
+        setLiveMsg({ type: "error", text: data.error || "Xóa fail" });
+        return;
+      }
+      removeLiveRowLocal(id);
+      setLiveMsg({
+        type: "ok",
+        text: data.message || `Đã xóa ${data.email || id}`,
+      });
     } catch (e) {
       setLiveMsg({ type: "error", text: (e as Error).message });
     } finally {
@@ -564,6 +626,7 @@ export default function UserHome() {
                                 type="button"
                                 className="btn-sm primary"
                                 disabled={busyId === r.id}
+                                title="Tạo link login và xóa cookie khỏi DB"
                                 onClick={() => void createLogin(r.id)}
                               >
                                 Login
@@ -575,6 +638,20 @@ export default function UserHome() {
                                 onClick={() => void viewCookie(r.id)}
                               >
                                 Cookie
+                              </button>
+                              <button
+                                type="button"
+                                className="btn-sm danger"
+                                disabled={busyId === r.id}
+                                title="Xóa cookie khỏi catalog"
+                                onClick={() =>
+                                  void deleteLiveAccount(
+                                    r.id,
+                                    r.email || r.filename || String(r.id)
+                                  )
+                                }
+                              >
+                                Xóa
                               </button>
                             </div>
                           </td>
