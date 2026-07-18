@@ -25,6 +25,188 @@ function copyText(text: string) {
   if (navigator.clipboard) void navigator.clipboard.writeText(text || "");
 }
 
+type LinkItem = { label: string; url: string };
+
+function pickPreferred(links: LinkItem[], kind: "pc" | "phone"): LinkItem | null {
+  const filtered = links.filter((l) => {
+    const lab = (l.label || "").toLowerCase();
+    const isPhone =
+      lab.includes("phone") || lab.includes("mobile") || lab.includes("unsupported");
+    if (kind === "phone") return isPhone;
+    // PC: exclude phone variants
+    return (lab.includes("pc") || lab.includes("desktop")) && !isPhone;
+  });
+  // Prefer browser-safe variants
+  const safe = filtered.find((l) => /safe|browser/i.test(l.label));
+  if (safe) return safe;
+  return filtered[0] || null;
+}
+
+function shortUrl(url: string, max = 42): string {
+  if (!url) return "";
+  try {
+    const u = new URL(url);
+    const token = u.searchParams.get("nftoken") || "";
+    const tip = token ? `…${token.slice(0, 8)}…` : u.pathname;
+    const s = `${u.host}${tip ? ` · ${tip}` : ""}`;
+    return s.length > max ? s.slice(0, max - 1) + "…" : s;
+  } catch {
+    return url.length > max ? url.slice(0, max - 1) + "…" : url;
+  }
+}
+
+/** Compact, mobile-friendly login links panel (replaces 4 bulky rows). */
+function LoginLinksPanel({
+  links,
+  email,
+  expires,
+  consumed,
+  onClose,
+  closeLabel = "Đóng",
+}: {
+  links: LinkItem[];
+  email?: string;
+  expires?: string;
+  consumed?: boolean;
+  onClose?: () => void;
+  closeLabel?: string;
+}) {
+  const [copied, setCopied] = useState<string | null>(null);
+  const [showAll, setShowAll] = useState(false);
+  const [showUrls, setShowUrls] = useState(false);
+
+  const pc = pickPreferred(links, "pc");
+  const phone = pickPreferred(links, "phone");
+  const primary = [pc, phone].filter(Boolean) as LinkItem[];
+
+  async function doCopy(url: string, key: string) {
+    try {
+      if (navigator.clipboard) await navigator.clipboard.writeText(url);
+      setCopied(key);
+      window.setTimeout(() => setCopied(null), 1600);
+    } catch {
+      /* ignore */
+    }
+  }
+
+  return (
+    <div className="login-panel">
+      <div className="login-panel-head">
+        <div>
+          <div className="login-panel-title">Link đăng nhập Netflix</div>
+          {email && <div className="login-panel-sub">{email}</div>}
+          {expires && (
+            <div className="login-panel-sub muted">Hết hạn (UTC): {expires}</div>
+          )}
+        </div>
+        {consumed && <span className="pill ok">Đã lấy · xóa DB</span>}
+      </div>
+
+      {consumed && (
+        <p className="login-panel-hint">
+          Cookie đã gỡ khỏi catalog. Copy hoặc mở link ngay (token hết hạn nhanh).
+        </p>
+      )}
+
+      <div className="login-cards">
+        {primary.map((l) => {
+          const isPhone = /phone|mobile|unsupported/i.test(l.label);
+          const key = isPhone ? "phone" : "pc";
+          return (
+            <div className={`login-card ${isPhone ? "is-phone" : "is-pc"}`} key={l.url}>
+              <div className="login-card-top">
+                <span className="login-card-icon" aria-hidden>
+                  {isPhone ? "📱" : "💻"}
+                </span>
+                <div className="login-card-meta">
+                  <strong>{isPhone ? "Điện thoại" : "PC / Máy tính"}</strong>
+                  <span className="muted">
+                    {/safe|browser/i.test(l.label) ? "Khuyên dùng (browser-safe)" : l.label}
+                  </span>
+                </div>
+              </div>
+              {showUrls && (
+                <code className="login-card-url" title={l.url}>
+                  {shortUrl(l.url, 56)}
+                </code>
+              )}
+              <div className="login-card-actions">
+                <button
+                  type="button"
+                  className="btn-sm"
+                  onClick={() => void doCopy(l.url, key)}
+                >
+                  {copied === key ? "Đã copy ✓" : "Copy link"}
+                </button>
+                <a
+                  className="btn-sm primary"
+                  href={l.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  Mở Netflix
+                </a>
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      {links.length > primary.length && (
+        <button
+          type="button"
+          className="login-more-toggle"
+          onClick={() => setShowAll((v) => !v)}
+        >
+          {showAll ? "Thu gọn" : `Hiện thêm ${links.length - primary.length} link khác`}
+        </button>
+      )}
+
+      {showAll && (
+        <div className="login-all-list">
+          {links.map((l) => (
+            <div className="login-all-item" key={`all-${l.url}-${l.label}`}>
+              <span className="login-all-label">{l.label}</span>
+              <div className="login-card-actions">
+                <button
+                  type="button"
+                  className="btn-sm"
+                  onClick={() => void doCopy(l.url, l.label)}
+                >
+                  {copied === l.label ? "Đã copy ✓" : "Copy"}
+                </button>
+                <a
+                  className="btn-sm open"
+                  href={l.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  Mở
+                </a>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <div className="login-panel-footer">
+        <button
+          type="button"
+          className="btn-sm ghost-text"
+          onClick={() => setShowUrls((v) => !v)}
+        >
+          {showUrls ? "Ẩn URL" : "Hiện URL rút gọn"}
+        </button>
+        {onClose && (
+          <button type="button" className="btn soft" onClick={onClose}>
+            {closeLabel}
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
 const LIVE_PAGE_SIZE_OPTIONS = [20, 50, 100, 200] as const;
 const LIVE_PAGE_SIZE_KEY = "user_live_page_size";
 
@@ -202,35 +384,17 @@ export default function UserHome() {
       setDetail((d) => ({
         ...d,
         [id]: (
-          <>
-            {consumed && (
-              <div className="status ok" style={{ marginBottom: 8 }}>
-                Cookie đã bị xóa khỏi DB (đã lấy link). Copy/mở link bên dưới ngay.
-              </div>
-            )}
-            {(data.links || []).map((l) => (
-              <div className="link-row" key={l.url}>
-                <strong style={{ minWidth: 100 }}>{l.label}</strong>
-                <code>{l.url}</code>
-                <button type="button" className="btn-sm" onClick={() => copyText(l.url)}>
-                  Copy
-                </button>
-                <a className="btn-sm open" href={l.url} target="_blank" rel="noopener noreferrer">
-                  Mở
-                </a>
-              </div>
-            ))}
-            <button
-              type="button"
-              className="btn soft"
-              onClick={() => {
-                if (consumed) removeLiveRowLocal(id);
-                else setDetail((x) => ({ ...x, [id]: null }));
-              }}
-            >
-              {consumed ? "Đóng & ẩn dòng" : "Đóng"}
-            </button>
-          </>
+          <LoginLinksPanel
+            links={data.links || []}
+            email={data.email}
+            expires={data.expires_at_utc}
+            consumed={consumed}
+            closeLabel={consumed ? "Đóng & ẩn dòng" : "Đóng"}
+            onClose={() => {
+              if (consumed) removeLiveRowLocal(id);
+              else setDetail((x) => ({ ...x, [id]: null }));
+            }}
+          />
         ),
       }));
       // Keep row briefly so user can copy links; hide on close or auto-remove after short delay
@@ -319,20 +483,7 @@ export default function UserHome() {
                   ))}
                 </div>
                 {r.nftoken?.ok && r.nftoken.links && (
-                  <div className="links-box">
-                    {r.nftoken.links.map((l) => (
-                      <div className="link-row" key={l.url}>
-                        <strong style={{ minWidth: 100 }}>{l.label}</strong>
-                        <code>{l.url}</code>
-                        <button type="button" className="btn-sm" onClick={() => copyText(l.url)}>
-                          Copy
-                        </button>
-                        <a className="btn-sm open" href={l.url} target="_blank" rel="noreferrer">
-                          Mở
-                        </a>
-                      </div>
-                    ))}
-                  </div>
+                  <LoginLinksPanel links={r.nftoken.links} />
                 )}
               </article>
             );
@@ -371,21 +522,8 @@ export default function UserHome() {
       const r = (data.results || []).find((x) => x.ok);
       const links = r?.links || data.links || [];
       setSingleHtml(
-        <article className="result-card">
-          <div className="links-box">
-            {links.map((l) => (
-              <div className="link-row" key={l.url}>
-                <strong style={{ minWidth: 100 }}>{l.label}</strong>
-                <code>{l.url}</code>
-                <button type="button" className="btn-sm" onClick={() => copyText(l.url)}>
-                  Copy
-                </button>
-                <a className="btn-sm open" href={l.url} target="_blank" rel="noreferrer">
-                  Mở
-                </a>
-              </div>
-            ))}
-          </div>
+        <article className="result-card result-card-links">
+          <LoginLinksPanel links={links} />
         </article>
       );
     } catch (e) {
